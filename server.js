@@ -1,1006 +1,744 @@
-
-const express = require("express");
-const http = require("http");
-const { Server } = require("socket.io");
+// Servidor de salas, chaveamento e partidas online 8 Ball Tournament.
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+const crypto = require('crypto');
+const fs = require('fs');
+const { Pool } = require('pg'); // ALTERADO AQUI - conexão PostgreSQL do Neon.
 
 const app = express();
 const server = http.createServer(app);
-
-const io = new Server(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
-});
-
-
-// ALTERADO AQUI - V21.06: ligas persistentes centralizadas; não dependem do criador conectado.
-const fs = require("fs");
-const path = require("path");
-const PF_LEAGUE_STORE_PATH = process.env.PF_LEAGUE_STORE_PATH || path.join(process.cwd(), "pf-online-leagues.json");
-let pfLeagueStore = { leagues: {} };
-try { if (fs.existsSync(PF_LEAGUE_STORE_PATH)) pfLeagueStore = JSON.parse(fs.readFileSync(PF_LEAGUE_STORE_PATH, "utf8")) || pfLeagueStore; } catch (e) { console.error("Falha ao carregar ligas persistentes:", e.message); }
-function pfLeaguePersist(){ try { const tmp=PF_LEAGUE_STORE_PATH+".tmp"; fs.writeFileSync(tmp,JSON.stringify(pfLeagueStore)); fs.renameSync(tmp,PF_LEAGUE_STORE_PATH); } catch(e){ console.error("Falha ao salvar ligas:",e.message); } }
-function pfLeagueCode(v){ return String(v||"").trim().toUpperCase().replace(/[^A-Z0-9-]/g,"").slice(0,20); }
-function pfLeagueNameKey(v){ return String(v||"").trim().toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g,""); }
-function pfLeagueReply(cb,obj){ if(typeof cb==="function")cb(obj); }
-function pfLeagueBroadcast(room){ if(!room)return; io.to("pf_league:"+room.code).emit("pf_league_state",room); }
-function pfLeagueMakeRounds(room){ const ps=(room.participants||[]).filter(p=>p.club); const arr=ps.map(p=>({pid:p.pid,club:p.club,player:p.player||"",playerId:p.playerId||"",departed:!!p.departed})); const rounds=[]; if(arr.length<2)return rounds; const list=arr.slice();if(list.length%2)list.push(null);const n=list.length;for(let r=0;r<n-1;r++){const games=[];for(let i=0;i<n/2;i++){let a=list[i],b=list[n-1-i];if(a&&b)games.push({a:{...a},b:{...b},bye:false});else games.push({a:a?{...a}:null,b:b?{...b}:null,bye:true});}rounds.push(games);list.splice(1,0,list.pop());}return rounds; }
-function pfLeagueNormalize(room){room.participants=room.participants||[];room.results=room.results||{};room.rounds=room.rounds||pfLeagueMakeRounds(room);room.round=Number(room.round)||0;room.matches=room.matches||{};return room;}
-function pfLeagueWOsForDeparted(room,pid){ const departing=room.participants.find(p=>p.pid===pid); if(!departing)return; departing.departed=true; departing.player=""; departing.playerId=""; departing.connected=false; (room.rounds||[]).forEach((round,ri)=>round.forEach((m,mi)=>{if(m.result||m.bye)return;const side=m.a&&m.a.pid===pid?"a":m.b&&m.b.pid===pid?"b":null;if(!side)return;const other=side==="a"?m.b:m.a;if(!other||other.departed)return;const key=ri+"-"+mi;room.results[key]={round:ri,match:mi,clubs:[m.a.club,m.b.club],scoreA:side==="a"?0:3,scoreB:side==="b"?0:3,completed:true,wo:true,reason:"W.O. — participante saiu da liga",updatedAt:Date.now()};m.result=room.results[key];m.status="completed";}));room.updatedAt=Date.now();}
-
-app.use(express.json());
-
-const rooms = new Map();
-// ALTERADO AQUI - V20.60: resultados e confirmações ficam privados até o fechamento integral da fase.
-const tournamentMatchPrivateResults = new Map();
-// ALTERADO AQUI - V20.48: temporizadores de tolerância exclusivos das salas do Torneio Online.
-const tournamentPresenceTimers = new Map();
-const TOURNAMENT_RECONNECT_GRACE_MS = 3 * 60 * 1000;
-function tournamentPresenceKey(code, playerId) { return `${code}:${playerId}`; }
-function clearTournamentPresenceTimer(code, playerId) {
-  const key = tournamentPresenceKey(code, playerId);
-  const timer = tournamentPresenceTimers.get(key);
-  if (timer) clearTimeout(timer);
-  tournamentPresenceTimers.delete(key);
-}
-function expireTournamentPlayer(code, playerId, reason) {
-  const room = rooms.get(code);
-  if (!room || room.mode !== "tournament" || !room.tournament) return;
-  const index = room.players.findIndex(p => p.playerId === playerId);
-  if (index < 0) return;
-  const player = room.players[index];
-  if (player.connected !== false) return;
-
-  const expirationReason = reason || "Prazo de reconexão encerrado.";
-  io.to(player.id).emit("tournament_presence_expired", { code, playerId, reason: expirationReason });
-  clearTournamentPresenceTimer(code, playerId);
-
-  // ALTERADO AQUI - V20.76: após o início, preservar o participante e seu vínculo com o confronto.
-  // A vaga só é removida por expiração enquanto a sala ainda está aguardando jogadores.
-  if (room.tournament.status === "waiting") {
-    room.players.splice(index, 1);
-    if (room.players.length && room.hostId === player.id) {
-      room.hostId = room.players[0].id;
-      room.players[0].isHost = true;
-    }
-    if (!room.players.length) rooms.delete(code);
-    else sendRoomUpdate(room);
-    broadcastTournamentList();
-    io.to(`tournament_observers:${code}`).emit("tournament_player_expired", { code, playerId, reason: expirationReason });
-    return;
-  }
-
-  // Em torneio iniciado/finalizado, mantém a vaga marcada como desconectada.
-  // Isso preserva a identidade usada pelo chaveamento e permite recuperação posterior.
-  player.connected = false;
-  player.disconnectedAt = player.disconnectedAt || Date.now();
-  sendRoomUpdate(room);
-  io.to(`tournament_observers:${code}`).emit("tournament_player_expired", { code, playerId, reason: expirationReason });
-}
-function startTournamentPresenceGrace(room, player, reason) {
-  // ALTERADO AQUI - V20.76: tolerância de reconexão também nas fases ready e finished.
-  if (!room || room.mode !== "tournament" || !room.tournament || !player) return;
-  if (!["waiting", "ready", "finished"].includes(room.tournament.status)) return;
-  player.connected = false;
-  player.disconnectedAt = Date.now();
-  const key = tournamentPresenceKey(room.code, player.playerId);
-  clearTournamentPresenceTimer(room.code, player.playerId);
-  const timer = setTimeout(() => expireTournamentPlayer(room.code, player.playerId, reason), TOURNAMENT_RECONNECT_GRACE_MS);
-  tournamentPresenceTimers.set(key, timer);
-}
-
-app.get("/", (req, res) => {
-  res.send("PÊNALTI MASTER - Servidor multiplayer online!");
-});
-
-app.get("/health", (req, res) => {
-  res.json({
-    status: "online",
-    rooms: rooms.size
-  });
-});
-
-function generateRoomCode() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let code;
-
-  do {
-    code = "";
-    for (let i = 0; i < 6; i++) {
-      code += chars[Math.floor(Math.random() * chars.length)];
-    }
-  } while (rooms.has(code));
-
-  return code;
-}
-
-function getPublicRoom(room) {
-  const result = {
-    code: room.code,
-    mode: room.mode,
-    maxPlayers: room.maxPlayers,
-    hostId: room.hostId,
-    players: room.players,
-    state: room.state
-  };
-
-  // ALTERADO AQUI - expõe os dados extras somente nas salas de torneio.
-  if (room.mode === "tournament" && room.tournament) {
-    result.tournament = room.tournament;
-  }
-
-  return result;
-}
-
-// ALTERADO AQUI - regras exclusivas do Torneio Multiplayer.
-const TOURNAMENT_PHASE_SLOTS = {
-  final: 2,
-  semi: 4,
-  quartas: 8,
-  oitavas: 16
-};
-
-function tournamentReply(callback, result) {
-  if (typeof callback === "function") callback(result);
-}
-
-function normalizeTournamentCode(value) {
-  // ALTERADO AQUI - aceita o código com ou sem o prefixo PF- e remove espaços/separadores.
-  let code = String(value || "").toUpperCase().trim().replace(/[^A-Z0-9]/g, "");
-  if (code.startsWith("PF")) code = code.slice(2);
-  return code.length === 6 ? `PF-${code}` : `PF-${code}`;
-}
-
-function normalizeClub(value) {
-  return String(value || "").trim().slice(0, 80);
-}
-
-// ALTERADO AQUI - V20.60: monta confrontos oficiais para qualquer fase, preservando o dono humano de cada clube.
-function buildTournamentMatchState(room, bracketOrder, phase) {
-  const currentPhase = String(phase || room.tournament.phase || "semi");
-  const humanByClub = new Map();
-  room.players.forEach(player => {
-    if (player.club) humanByClub.set(String(player.club).toLocaleLowerCase("pt-BR"), {
-      playerId: String(player.playerId),
-      name: String(player.name || "Jogador")
-    });
-  });
-
-  const matches = [];
-  for (let index = 0; index < bracketOrder.length; index += 2) {
-    const home = bracketOrder[index];
-    const away = bracketOrder[index + 1];
-    if (!home || !away) continue;
-    const homeOwner = humanByClub.get(String(home).toLocaleLowerCase("pt-BR")) || null;
-    const awayOwner = humanByClub.get(String(away).toLocaleLowerCase("pt-BR")) || null;
-    if (!homeOwner || !awayOwner) throw new Error("Confronto inválido: cada clube precisa pertencer a um jogador humano.");
-    // ALTERADO AQUI - V20.73: todo confronto oficial é entre dois jogadores humanos.
-    const matchType = "player_vs_player";
-
-    matches.push({
-      id: `${currentPhase}-M${matches.length + 1}`,
-      phase: currentPhase,
-      index: matches.length,
-      home,
-      away,
-      homePlayerId: homeOwner ? homeOwner.playerId : null,
-      awayPlayerId: awayOwner ? awayOwner.playerId : null,
-      type: matchType,
-      status: "pending",
-      result: null,
-      winner: null,
-      createdAt: Date.now()
-    });
-  }
-
-  return {
-    version: 2,
-    phase: currentPhase,
-    phaseStatus: "in_progress",
-    matches,
-    completedPhases: [],
-    champion: null,
-    updatedAt: Date.now()
-  };
-}
-
-function tournamentPrivateResultKey(code, matchId) {
-  return `${code}:${matchId}`;
-}
-
-function validTournamentGoals(value) {
-  const goals = Number(value);
-  return Number.isInteger(goals) && goals >= 0 && goals <= 20 ? goals : null;
-}
-
-// Desempate determinístico executado no servidor para placares empatados.
-function tournamentTieBreakWinner(match) {
-  const seed = `${match.id}|${match.home}|${match.away}|${match.result.homeScore}-${match.result.awayScore}`;
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i++) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0) % 2 === 0 ? match.home : match.away;
-}
-
-// ALTERADO AQUI - V20.73: não existe simulação automática; cada resultado depende dos dois jogadores.
-
-function publishTournamentMatchState(room, completedPhase) {
-  const payload = {
-    code: room.code,
-    matchState: room.tournament.matchState
-  };
-  io.to(room.code).emit("tournament_match_state_updated", payload);
-  io.to(`tournament_observers:${room.code}`).emit("tournament_match_state_updated", payload);
-  if (completedPhase) {
-    const phasePayload = { code: room.code, completedPhase, matchState: room.tournament.matchState };
-    io.to(room.code).emit("tournament_phase_completed", phasePayload);
-    io.to(`tournament_observers:${room.code}`).emit("tournament_phase_completed", phasePayload);
-  }
-}
-
-// Só conclui uma fase quando existe resultado privado para TODOS os confrontos.
-// Depois publica a fase inteira e cria a próxima com os vencedores na ordem dos confrontos.
-function completeTournamentPhaseIfReady(room) {
-  const state = room && room.tournament && room.tournament.matchState;
-  if (!state || !Array.isArray(state.matches) || !state.matches.length) return false;
-  const privateResults = state.matches.map(match => tournamentMatchPrivateResults.get(tournamentPrivateResultKey(room.code, match.id)));
-  // Uma confirmação isolada de P×P ainda não é placar final e nunca pode fechar a fase.
-  if (privateResults.some(result => !result || !Number.isInteger(result.homeScore) || !Number.isInteger(result.awayScore))) return false;
-
-  const completedMatches = state.matches.map((match, index) => {
-    const result = Object.assign({}, privateResults[index]);
-    const winner = result.winner || (result.homeScore > result.awayScore ? match.home
-      : result.awayScore > result.homeScore ? match.away : tournamentTieBreakWinner(Object.assign({}, match, { result })));
-    return Object.assign({}, match, {
-      status: "completed",
-      result: {
-        homeScore: result.homeScore,
-        awayScore: result.awayScore,
-        source: result.source || "player_reports",
-        completedAt: result.completedAt || Date.now()
-      },
-      winner
-    });
-  });
-
-  const completedPhase = {
-    phase: state.phase,
-    matches: completedMatches,
-    completedAt: Date.now()
-  };
-  const history = (Array.isArray(state.completedPhases) ? state.completedPhases : []).concat([completedPhase]);
-  const winners = completedMatches.map(match => match.winner);
-  state.phaseStatus = "completed";
-  state.matches = completedMatches;
-  state.completedPhases = history;
-  state.updatedAt = Date.now();
-  state.champion = winners.length === 1 ? winners[0] : null;
-
-  state.matches.forEach(match => tournamentMatchPrivateResults.delete(tournamentPrivateResultKey(room.code, match.id)));
-
-  const nextPhaseByCurrent = { oitavas: "quartas", quartas: "semi", semi: "final", final: null };
-  const nextPhase = nextPhaseByCurrent[state.phase] || null;
-  if (nextPhase && winners.length > 1) {
-    const nextState = buildTournamentMatchState(room, winners, nextPhase);
-    nextState.completedPhases = history;
-    nextState.version = 2;
-    room.tournament.matchState = nextState;
-    // ALTERADO AQUI - V20.73: a próxima fase contém somente vencedores humanos da fase anterior.
-    return (sendRoomUpdate(room), publishTournamentMatchState(room, completedPhase), true);
-  }
-
-  state.phaseStatus = "finished";
-  state.champion = winners[0] || null;
-  room.tournament.status = "finished";
-  room.tournament.finishedAt = Date.now();
-  room.tournament.champion = state.champion;
-  sendRoomUpdate(room);
-  publishTournamentMatchState(room, completedPhase);
-  broadcastTournamentList();
-  return true;
-}
-
-function tournamentRoomForSocket(socket, code) {
-  const room = rooms.get(normalizeTournamentCode(code));
-  if (!room || room.mode !== "tournament") return null;
-  if (!room.players.some(player => player.id === socket.id)) return null;
-  return room;
-}
-
-// ALTERADO AQUI - lista pública e atualizações separadas para participantes e observadores.
-function getPublicTournamentList() {
-  const now = Date.now();
-  // ALTERADO AQUI - remove salas de espera abandonadas; torneios em andamento não expiram por tempo.
-  for (const [code, room] of rooms.entries()) {
-    if (room.mode !== "tournament" || !room.tournament) continue;
-    const createdAt = Number(room.tournament.createdAt || 0);
-    if (room.tournament.status === "waiting" && createdAt && now - createdAt > 60 * 60 * 1000) {
-      rooms.delete(code);
-      io.to(`tournament_observers:${code}`).emit("tournament_room_closed", { code, reason: "A sala antiga expirou por falta de início." });
-      continue;
-    }
-    // ALTERADO AQUI - recupera como encerrado qualquer torneio cujo estado oficial já tenha campeão.
-    const officialState = room.tournament.bracketState;
-    if (room.tournament.status === "ready" && officialState && String(officialState.champion || "").trim()) {
-      room.tournament.status = "finished";
-      room.tournament.finishedAt = Number(room.tournament.finishedAt || now);
-    }
-  }
-  return Array.from(rooms.values())
-    .filter(room => room.mode === "tournament" && room.tournament && ["waiting", "ready"].includes(room.tournament.status))
-    .map(room => ({
-      code: room.code,
-      hostName: room.players.find(player => player.id === room.hostId)?.name || "Organizador",
-      hostClub: room.players.find(player => player.id === room.hostId)?.club || "Clube não definido",
-      phase: room.tournament.phase,
-      status: room.tournament.status,
-      playersCount: room.players.length,
-      maxPlayers: room.tournament.humanSlots,
-      bracketSlots: room.tournament.bracketSlots,
-      createdAt: room.tournament.createdAt
-    }));
-}
-
-function broadcastTournamentList() {
-  io.emit("tournament_rooms_list", getPublicTournamentList());
-}
-
-function sendRoomUpdate(room) {
-  const publicRoom = getPublicRoom(room);
-  io.to(room.code).emit("room_updated", publicRoom);
-  // Observadores recebem somente dados da chave/sala; não entram no canal de gameplay.
-  if (room.mode === "tournament") {
-    io.to(`tournament_observers:${room.code}`).emit("tournament_room_updated", publicRoom);
-    broadcastTournamentList();
-  }
-}
-
-io.on("connection", (socket) => {
-  // Persistent online leagues API. Creator privileges are attached to creatorPlayerId, not socket lifetime.
-  socket.on("pf_league_create", (data={}, cb)=>{
-    // ALTERADO AQUI - Código é gerado automaticamente se o HTML não enviar um.
-    let code=pfLeagueCode(data.code); const name=String(data.name||"").trim().slice(0,40), playerId=String(data.playerId||"").trim(), player=String(data.player||"Jogador").trim().slice(0,24), club=normalizeClub(data.club), slots=Math.max(2,Math.min(20,Number(data.slots)||4));
-    if(!code){ do { code=Math.random().toString(36).slice(2,8).toUpperCase(); } while(pfLeagueStore.leagues[code]); }
-    if(!name||!playerId||!club)return pfLeagueReply(cb,{ok:false,error:"Preencha nome, jogador e clube."});
-    if(pfLeagueStore.leagues[code])return pfLeagueReply(cb,{ok:false,error:"Código já está em uso. Escolha outro."});
-    if(Object.values(pfLeagueStore.leagues).some(x=>pfLeagueNameKey(x.name)===pfLeagueNameKey(name)&&!x.removed))return pfLeagueReply(cb,{ok:false,error:"Já existe uma liga com esse nome. Use um nome diferente."});
-    const room={code,name,league:String(data.league||"Campeonato"),continent:data.continent||"europe",slots,creatorPlayerId:playerId,creatorName:player,creatorClub:club,createdAt:Date.now(),updatedAt:Date.now(),removed:false,finalized:false,round:0,participants:[{pid:"host",playerId,player,club,connected:true,joinedAt:Date.now()}],results:{},rounds:[],matches:{}};pfLeagueNormalize(room);pfLeagueStore.leagues[code]=room;pfLeaguePersist();socket.join("pf_league:"+code);pfLeagueReply(cb,{ok:true,room});pfLeagueBroadcast(room);
-  });
-  // ALTERADO AQUI - Diagnóstico da lista pública + compatibilidade com o HTML.
-  socket.on("pf_league_list_available", (data={}, cb)=>{
-    const all=Object.values(pfLeagueStore.leagues||{});
-    const list=all.filter(room=>!room.removed&&!room.finalized&&room.participants&&room.participants.filter(p=>!p.departed).length<room.slots)
-      .sort((a,b)=>(b.updatedAt||b.createdAt||0)-(a.updatedAt||a.createdAt||0))
-      .map(room=>({code:room.code,name:room.name,league:room.league,continent:room.continent,slots:room.slots,participantCount:room.participants.filter(p=>!p.departed).length,participants:room.participants.map(p=>({player:p.player,club:p.club,playerId:p.playerId,departed:!!p.departed})),createdAt:room.createdAt,updatedAt:room.updatedAt}));
-    // O HTML V21.12 lê r.rooms; versões anteriores podem ler r.leagues.
-    console.log("[PF_LIGAS_LISTA] pedido recebido", {
-      socketId: socket.id,
-      totalArmazenadas: all.length,
-      abertasComVagas: list.length,
-      codigos: list.map(room=>room.code)
-    });
-    pfLeagueReply(cb,{ok:true,rooms:list,leagues:list});
-  });
-  socket.on("pf_league_lookup", (data={}, cb)=>{const code=pfLeagueCode(data.code),room=pfLeagueStore.leagues[code];if(!room||room.removed)return pfLeagueReply(cb,{ok:false,error:"Liga não encontrada."});pfLeagueReply(cb,{ok:true,room:pfLeagueNormalize(room)});});
-  socket.on("pf_league_join", (data={}, cb)=>{const code=pfLeagueCode(data.code),room=pfLeagueStore.leagues[code],playerId=String(data.playerId||"").trim(),player=String(data.player||"Jogador").trim().slice(0,24),club=normalizeClub(data.club);if(!room||room.removed)return pfLeagueReply(cb,{ok:false,error:"Liga não encontrada ou removida."});if(room.finalized)return pfLeagueReply(cb,{ok:false,error:"Liga já finalizada."});if(!playerId||!club)return pfLeagueReply(cb,{ok:false,error:"Selecione seu clube e confirme."});pfLeagueNormalize(room);let part=room.participants.find(p=>p.playerId===playerId&&!p.departed);if(part){part.player=player;part.club=club;part.connected=true;part.socketId=socket.id;}else{if(room.participants.length>=room.slots)return pfLeagueReply(cb,{ok:false,error:"Liga cheia."});if(Object.values(room.results||{}).some(v=>v&&v.completed))return pfLeagueReply(cb,{ok:false,error:"A liga já começou. Não é possível alterar participantes após resultados registrados."});if(room.participants.some(p=>p.club.toLowerCase()===club.toLowerCase()&&!p.departed))return pfLeagueReply(cb,{ok:false,error:"Esse clube já está ocupado."});part={pid:"p"+Math.random().toString(36).slice(2,9),playerId,player,club,connected:true,socketId:socket.id,joinedAt:Date.now()};room.participants.push(part);room.rounds=pfLeagueMakeRounds(room);}room.updatedAt=Date.now();socket.join("pf_league:"+code);pfLeaguePersist();pfLeagueReply(cb,{ok:true,room,pid:part.pid});pfLeagueBroadcast(room);});
-  socket.on("pf_league_reconnect", (data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room||room.removed)return pfLeagueReply(cb,{ok:false,error:"Liga indisponível."});const part=room.participants.find(p=>p.playerId===String(data.playerId||"")&&!p.departed);if(!part)return pfLeagueReply(cb,{ok:false,error:"Você não faz mais parte desta liga."});part.connected=true;part.socketId=socket.id;socket.join("pf_league:"+room.code);room.updatedAt=Date.now();pfLeaguePersist();pfLeagueReply(cb,{ok:true,room,pid:part.pid});pfLeagueBroadcast(room);});
-  socket.on("pf_league_leave", (data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room)return pfLeagueReply(cb,{ok:false,error:"Liga não encontrada."});const part=room.participants.find(p=>p.playerId===String(data.playerId||"")&&!p.departed);if(!part||part.playerId===room.creatorPlayerId)return pfLeagueReply(cb,{ok:false,error:"Criador não pode sair pelo botão de participante."});pfLeagueWOsForDeparted(room,part.pid);part.socketId=null;part.connected=false;room.updatedAt=Date.now();pfLeaguePersist();socket.leave("pf_league:"+room.code);pfLeagueReply(cb,{ok:true,room});pfLeagueBroadcast(room);});
-  socket.on("pf_league_update", (data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room||room.removed)return pfLeagueReply(cb,{ok:false,error:"Liga indisponível."});const actor=String(data.playerId||"");if(actor!==room.creatorPlayerId&&!room.participants.some(p=>p.playerId===actor&&!p.departed))return pfLeagueReply(cb,{ok:false,error:"Sem autorização."});const patch=data.patch||{};if(patch.results&&typeof patch.results==="object")room.results=patch.results;if(Array.isArray(patch.rounds))room.rounds=patch.rounds;if(Number.isInteger(patch.round))room.round=patch.round;if(patch.matchSession!==undefined)room.matchSession=patch.matchSession;if(patch.finalized===true&&actor===room.creatorPlayerId)room.finalized=true;room.updatedAt=Date.now();pfLeaguePersist();pfLeagueReply(cb,{ok:true,room});pfLeagueBroadcast(room);});
-  socket.on("pf_league_finalize", (data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room)return pfLeagueReply(cb,{ok:false,error:"Liga não encontrada."});if(String(data.playerId)!==room.creatorPlayerId)return pfLeagueReply(cb,{ok:false,error:"Somente o criador pode finalizar."});const all=(room.rounds||[]).every(r=>r.every(m=>m.bye||m.result||room.results[(room.rounds.indexOf(r))+"-"+r.indexOf(m)]));if(!all)return pfLeagueReply(cb,{ok:false,error:"Ainda existem partidas pendentes."});room.finalized=true;room.finalizedAt=Date.now();room.updatedAt=Date.now();pfLeaguePersist();pfLeagueReply(cb,{ok:true,room});pfLeagueBroadcast(room);});
-  socket.on("pf_league_remove", (data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room)return pfLeagueReply(cb,{ok:false,error:"Liga não encontrada."});if(String(data.playerId)!==room.creatorPlayerId)return pfLeagueReply(cb,{ok:false,error:"Somente o criador pode remover."});room.removed=true;room.removedAt=Date.now();room.updatedAt=Date.now();pfLeaguePersist();io.to("pf_league:"+room.code).emit("pf_league_removed",{code:room.code});pfLeagueReply(cb,{ok:true});});
-  socket.on("pf_league_match_request",(data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room||room.removed||room.finalized)return pfLeagueReply(cb,{ok:false,error:"Liga indisponível."});const ri=Number(data.round),mi=Number(data.match),m=room.rounds?.[ri]?.[mi];if(!m||!m.a||!m.b||m.result)return pfLeagueReply(cb,{ok:false,error:"Partida inválida ou já concluída."});const player=room.participants.find(p=>p.playerId===String(data.playerId)&&!p.departed);if(!player||![m.a.pid,m.b.pid].includes(player.pid))return pfLeagueReply(cb,{ok:false,error:"Você não participa deste confronto."});const session={id:"lm"+Date.now(),round:ri,match:mi,pids:[m.a.pid,m.b.pid],clubs:[m.a.club,m.b.club],ready:[],phase:"waiting",createdAt:Date.now()};room.matchSession=session;room.updatedAt=Date.now();pfLeaguePersist();pfLeagueReply(cb,{ok:true,session});pfLeagueBroadcast(room);});
-  socket.on("pf_league_match_ready",(data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)],s=room&&room.matchSession;if(!s||s.id!==data.sessionId)return pfLeagueReply(cb,{ok:false,error:"Sessão inválida."});const part=room.participants.find(p=>p.playerId===String(data.playerId)&&!p.departed);if(!part||!s.pids.includes(part.pid))return pfLeagueReply(cb,{ok:false,error:"Jogador não pertence ao confronto."});if(!s.ready.includes(part.pid))s.ready.push(part.pid);if(s.ready.length===2){s.phase="countdown";s.startAt=Date.now()+5000;}room.updatedAt=Date.now();pfLeaguePersist();pfLeagueReply(cb,{ok:true,session:s});pfLeagueBroadcast(room);});
-  socket.on("pf_league_result",(data={},cb)=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room||room.removed)return pfLeagueReply(cb,{ok:false,error:"Liga indisponível."});const ri=Number(data.round),mi=Number(data.match),m=room.rounds?.[ri]?.[mi],a=Number(data.scoreA),b=Number(data.scoreB);if(!m||!m.a||!m.b||m.result||!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<0)return pfLeagueReply(cb,{ok:false,error:"Resultado inválido."});const part=room.participants.find(p=>p.playerId===String(data.playerId)&&!p.departed);if(!part||![m.a.pid,m.b.pid].includes(part.pid))return pfLeagueReply(cb,{ok:false,error:"Você não participa deste jogo."});const result={round:ri,match:mi,clubs:[m.a.club,m.b.club],scoreA:a,scoreB:b,completed:true,updatedAt:Date.now()};room.results[ri+"-"+mi]=result;m.result=result;m.status="completed";room.matchSession=null;room.updatedAt=Date.now();pfLeaguePersist();pfLeagueReply(cb,{ok:true,room,result});pfLeagueBroadcast(room);});
-  socket.on("pf_league_disconnect",(data={})=>{const room=pfLeagueStore.leagues[pfLeagueCode(data.code)];if(!room)return;const p=room.participants.find(x=>x.socketId===socket.id);if(p){p.connected=false;p.socketId=null;room.updatedAt=Date.now();pfLeaguePersist();pfLeagueBroadcast(room);}});
-
-  console.log("Jogador conectado:", socket.id);
-
-  socket.on("create_room", (data = {}, callback) => {
-    const mode = ["1v1", "tournament", "master_league"].includes(data.mode)
-      ? data.mode
-      : "1v1";
-
-    const maxPlayers = Math.min(
-      16,
-      Math.max(2, Number(data.maxPlayers) || 2)
-    );
-
-    const code = generateRoomCode();
-
-    const player = {
-      id: socket.id,
-      playerId: String(data.playerId || socket.id),
-      name: String(data.playerName || "Jogador").slice(0, 24),
-      isHost: true
-    };
-
-    const room = {
-      code,
-      mode,
-      maxPlayers,
-      hostId: socket.id,
-      players: [player],
-      state: null
-    };
-
-    rooms.set(code, room);
-    socket.join(code);
-
-    const result = {
-      success: true,
-      room: getPublicRoom(room)
-    };
-
-    if (typeof callback === "function") callback(result);
-
-    socket.emit("room_created", result.room);
-    console.log("Sala criada:", code, mode);
-  });
-
-  socket.on("join_room", (data = {}, callback) => {
-    const code = String(data.code || "").toUpperCase().trim();
-    const room = rooms.get(code);
-
-    if (!room) {
-      if (typeof callback === "function") {
-        callback({ success: false, error: "Sala não encontrada." });
-      }
-      return;
-    }
-
-    if (room.players.length >= room.maxPlayers) {
-      if (typeof callback === "function") {
-        callback({ success: false, error: "Sala cheia." });
-      }
-      return;
-    }
-
-    if (room.players.some(p => p.playerId === String(data.playerId || ""))) {
-      if (typeof callback === "function") {
-        callback({ success: false, error: "Jogador já está na sala." });
-      }
-      return;
-    }
-
-    const player = {
-      id: socket.id,
-      playerId: String(data.playerId || socket.id),
-      name: String(data.playerName || "Jogador").slice(0, 24),
-      isHost: false
-    };
-
-    room.players.push(player);
-    socket.join(code);
-
-    const result = {
-      success: true,
-      room: getPublicRoom(room)
-    };
-
-    if (typeof callback === "function") callback(result);
-
-    socket.emit("room_joined", result.room);
-    sendRoomUpdate(room);
-
-    console.log("Jogador entrou na sala:", code);
-  });
-
-  // ALTERADO AQUI - criação de sala exclusiva do Torneio Multiplayer.
-  socket.on("tournament_create_room", (data = {}, callback) => {
-    const code = normalizeTournamentCode(data.code);
-    const creatorPlayerId = String(data.playerId || socket.id);
-    // ALTERADO AQUI - ao criar um novo torneio, remove as salas antigas ainda aguardando do mesmo criador.
-    for (const [oldCode, oldRoom] of rooms.entries()) {
-      if (oldRoom.mode === "tournament" && oldRoom.tournament &&
-          oldRoom.tournament.status === "waiting" &&
-          oldRoom.players.some(player => player.isHost && player.playerId === creatorPlayerId)) {
-        rooms.delete(oldCode);
-        io.to(`tournament_observers:${oldCode}`).emit("tournament_room_closed", {
-          code: oldCode,
-          reason: "O organizador criou um novo torneio."
-        });
-      }
-    }
-    const phase = String(data.phase || "").toLowerCase();
-    const bracketSlots = TOURNAMENT_PHASE_SLOTS[phase];
-    const humanSlots = Number(data.participants);
-    const hostClub = normalizeClub(data.club);
-    const requestedBots = Array.isArray(data.botClubs) ? data.botClubs.filter(Boolean) : [];
-
-    if (!/^PF-[A-Z0-9]{6}$/.test(code)) {
-      return tournamentReply(callback, { success: false, error: "Código de sala inválido." });
-    }
-    if (rooms.has(code)) {
-      return tournamentReply(callback, { success: false, error: "Este código já está em uso. Gere outro." });
-    }
-    if (!bracketSlots || ![2, 4, 8, 16].includes(humanSlots) || humanSlots !== bracketSlots) {
-      return tournamentReply(callback, { success: false, error: "Esta fase exige que todas as vagas sejam preenchidas por jogadores humanos." });
-    }
-    if (requestedBots.length) {
-      return tournamentReply(callback, { success: false, error: "Clubes BOT foram removidos do Torneio Online. Todas as vagas são humanas." });
-    }
-    if (!hostClub) {
-      return tournamentReply(callback, { success: false, error: "Selecione seu clube antes de criar a sala." });
-    }
-    const allClubs = [hostClub];
-
-    const player = {
-      id: socket.id,
-      playerId: String(data.playerId || socket.id),
-      name: String(data.playerName || "Jogador").slice(0, 24),
-      club: hostClub,
-      connected: true,
-      isHost: true
-    };
-
-    const room = {
-      code,
-      mode: "tournament",
-      maxPlayers: humanSlots,
-      hostId: socket.id,
-      players: [player],
-      state: null,
-      observers: new Set(),
-      tournament: {
-        phase,
-        bracketSlots,
-        humanSlots,
-        status: "waiting",
-        createdAt: Date.now()
-      }
-    };
-
-    rooms.set(code, room);
-    socket.join(code);
-
-    const result = { success: true, room: getPublicRoom(room) };
-    tournamentReply(callback, result);
-    socket.emit("tournament_room_created", result.room);
-    sendRoomUpdate(room);
-    broadcastTournamentList();
-    console.log("Sala de torneio criada:", code, phase, humanSlots);
-  });
-
-  // ALTERADO AQUI - entrada em sala de torneio por código PF-XXXXXX.
-  socket.on("tournament_join_room", (data = {}, callback) => {
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-
-    if (!room || room.mode !== "tournament") {
-      return tournamentReply(callback, { success: false, error: "Sala de torneio não encontrada." });
-    }
-    if (room.tournament.status !== "waiting") {
-      return tournamentReply(callback, { success: false, error: "Este torneio já foi iniciado." });
-    }
-    const playerId = String(data.playerId || socket.id);
-    const existingPlayer = room.players.find(player => player.playerId === playerId);
-    if (existingPlayer) {
-      // ALTERADO AQUI - permite retomar o mesmo perfil se o socket anterior já caiu.
-      const oldSocketConnected = io.sockets.sockets.has(existingPlayer.id);
-      if (oldSocketConnected) {
-        return tournamentReply(callback, { success: false, error: "Este perfil já está conectado a este torneio." });
-      }
-      const previousSocketId = existingPlayer.id;
-      existingPlayer.id = socket.id;
-      existingPlayer.connected = true;
-      clearTournamentPresenceTimer(code, playerId);
-      delete existingPlayer.disconnectedAt;
-      if (room.hostId === previousSocketId) room.hostId = socket.id;
-      existingPlayer.name = String(data.playerName || existingPlayer.name || "Jogador").slice(0, 24);
-      socket.join(code);
-      const resumed = { success: true, room: getPublicRoom(room), reconnected: true };
-      tournamentReply(callback, resumed);
-      socket.emit("tournament_room_joined", resumed.room);
-      sendRoomUpdate(room);
-      console.log("Participante reconectado ao torneio:", code, existingPlayer.name);
-      return;
-    }
-
-    if (room.players.length >= room.maxPlayers) {
-      return tournamentReply(callback, { success: false, error: "Todas as vagas de participantes já foram preenchidas." });
-    }
-
-    const player = {
-      id: socket.id,
-      playerId,
-      name: String(data.playerName || "Jogador").slice(0, 24),
-      club: "",
-      connected: true,
-      isHost: false
-    };
-
-    room.players.push(player);
-    socket.join(code);
-
-    const result = { success: true, room: getPublicRoom(room) };
-    tournamentReply(callback, result);
-    socket.emit("tournament_room_joined", result.room);
-    sendRoomUpdate(room);
-    console.log("Participante entrou no torneio:", code, player.name);
-  });
-
-  // ALTERADO AQUI - V20.75: recuperação da sala pelo playerId sem bloquear quem reconecta após o início.
-  socket.on("tournament_sync_state", (data = {}, callback) => {
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-    const playerId = String(data.playerId || "");
-    const player = room && room.mode === "tournament" && room.players.find(item => item.playerId === playerId);
-    if (!room || !player) return tournamentReply(callback, { success: false, error: "Participante ou torneio não encontrado. Entre novamente pelo código da sala." });
-    const previousSocketId = player.id;
-    if (previousSocketId !== socket.id) {
-      const previousSocket = io.sockets.sockets.get(previousSocketId);
-      if (previousSocket && previousSocket.id !== socket.id) previousSocket.leave(room.code);
-      player.id = socket.id;
-      player.connected = true;
-      delete player.disconnectedAt;
-      if (player.isHost) room.hostId = socket.id;
-      clearTournamentPresenceTimer(code, playerId);
-      socket.join(room.code);
-    }
-    const syncedRoom = getPublicRoom(room);
-    tournamentReply(callback, { success: true, room: syncedRoom, revision: Number(room.tournament.syncRevision || 0) });
-    if (["ready", "finished"].includes(room.tournament.status)) {
-      const payload = { code: room.code, revision: Number(room.tournament.syncRevision || 1), status: room.tournament.status, room: syncedRoom };
-      socket.emit("tournament_state", payload);
-    } else {
-      sendRoomUpdate(room);
-    }
-  });
-
-  // ALTERADO AQUI - lista torneios aguardando participantes para a tela ENTRAR NO TORNEIO.
-  socket.on("tournament_list_rooms", (callback) => {
-    const list = getPublicTournamentList();
-    tournamentReply(callback, { success: true, rooms: list });
-    socket.emit("tournament_rooms_list", list);
-  });
-
-  // ALTERADO AQUI - observador acompanha somente a sala/chave, sem ocupar vaga de jogador.
-  socket.on("tournament_observe_room", (data = {}, callback) => {
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-    if (!room || room.mode !== "tournament" || !room.tournament || !["waiting", "ready"].includes(room.tournament.status)) {
-      return tournamentReply(callback, { success: false, error: "Torneio não encontrado ou já encerrado." });
-    }
-    const observerChannel = `tournament_observers:${room.code}`;
-    socket.join(observerChannel);
-    room.observers = room.observers || new Set();
-    room.observers.add(socket.id);
-    const result = { success: true, room: getPublicRoom(room), observing: true };
-    tournamentReply(callback, result);
-    socket.emit("tournament_observe_joined", result);
-  });
-
-  // ALTERADO AQUI - saída explícita do modo observador.
-  socket.on("tournament_stop_observing", (data = {}) => {
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-    socket.leave(`tournament_observers:${code}`);
-    if (room && room.observers) room.observers.delete(socket.id);
-  });
-
-  // ALTERADO AQUI - V20.48: presença e tolerância de 3 minutos somente na sala de espera do Torneio Online.
-  socket.on("tournament_presence", (data = {}, callback) => {
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-    const player = room && room.mode === "tournament" && room.players.find(p => p.playerId === String(data.playerId || "") && p.id === socket.id);
-    if (!room || !player || room.tournament.status !== "waiting") {
-      return tournamentReply(callback, { success: false, error: "Presença não aplicável a esta sala." });
-    }
-    if (data.state === "background") {
-      startTournamentPresenceGrace(room, player, "O participante não retornou em até 3 minutos.");
-    } else {
-      clearTournamentPresenceTimer(code, player.playerId);
-      player.connected = true;
-      delete player.disconnectedAt;
-    }
-    sendRoomUpdate(room);
-    tournamentReply(callback, { success: true, room: getPublicRoom(room) });
-  });
-
-  // ALTERADO AQUI - V20.48: inatividade confirmada no aparelho encerra a vaga imediatamente.
-  socket.on("tournament_leave_inactive", (data = {}, callback) => {
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-    if (!room || room.mode !== "tournament" || room.tournament.status !== "waiting") {
-      return tournamentReply(callback, { success: false, error: "A sala não está aguardando participantes." });
-    }
-    const index = room.players.findIndex(p => p.id === socket.id && p.playerId === String(data.playerId || ""));
-    if (index < 0) return tournamentReply(callback, { success: false, error: "Participante não encontrado." });
-    const player = room.players[index];
-    clearTournamentPresenceTimer(code, player.playerId);
-    room.players.splice(index, 1);
-    const wasHost = room.hostId === socket.id;
-    if (wasHost && room.players.length) { room.hostId = room.players[0].id; room.players[0].isHost = true; }
-    if (!room.players.length) rooms.delete(code);
-    else sendRoomUpdate(room);
-    broadcastTournamentList();
-    tournamentReply(callback, { success: true });
-  });
-
-  // ALTERADO AQUI - participante escolhe/atualiza seu clube na sala.
-  socket.on("tournament_select_club", (data = {}, callback) => {
-    const room = tournamentRoomForSocket(socket, data.code);
-    if (!room || room.tournament.status !== "waiting") {
-      return tournamentReply(callback, { success: false, error: "Sala indisponível para alterar o clube." });
-    }
-
-    const player = room.players.find(item => item.id === socket.id);
-    const club = normalizeClub(data.club);
-    if (!club) {
-      return tournamentReply(callback, { success: false, error: "Selecione um clube válido." });
-    }
-
-    const reservedClubs = room.players.filter(item => item.id !== socket.id)
-      .map(item => item.club).filter(Boolean).map(value => value.toLowerCase());
-
-    if (reservedClubs.includes(club.toLowerCase())) {
-      return tournamentReply(callback, { success: false, error: "Este clube já foi escolhido por outro participante." });
-    }
-
-    player.club = club;
-    tournamentReply(callback, { success: true, room: getPublicRoom(room) });
-    sendRoomUpdate(room);
-  });
-
-  // ALTERADO AQUI - início somente quando humanos e clubes estão confirmados.
-  socket.on("tournament_start", (data = {}, callback) => {
-    // ALTERADO AQUI - Recupera a autoria pelo ID persistente do criador quando o navegador reconecta com um novo Socket ID.
-    const code = normalizeTournamentCode(data.code);
-    const room = rooms.get(code);
-    const playerId = String(data.playerId || "");
-    const hostPlayer = room && room.mode === "tournament" && room.players.find(player => player.playerId === playerId && player.isHost);
-    if (room && hostPlayer && room.hostId !== socket.id) {
-      const previousSocketId = hostPlayer.id;
-      const previousSocket = io.sockets.sockets.get(previousSocketId);
-      if (previousSocket && previousSocket.id !== socket.id) previousSocket.leave(room.code);
-      hostPlayer.id = socket.id;
-      hostPlayer.connected = true;
-      room.hostId = socket.id;
-      socket.join(room.code);
-    }
-    if (!room || room.mode !== "tournament" || room.hostId !== socket.id) {
-      return tournamentReply(callback, { success: false, error: "Somente o criador pode iniciar o torneio. Reconecte-se à sala e tente novamente." });
-    }
-    // ALTERADO AQUI - V20.75: início idempotente; repetição do pedido devolve o estado oficial já gravado.
-    if (room.tournament.status === "ready" || room.tournament.status === "finished") {
-      const currentRoom = getPublicRoom(room);
-      return tournamentReply(callback, { success: true, room: currentRoom, alreadyStarted: true, revision: Number(room.tournament.syncRevision || 1) });
-    }
-    if (room.tournament.status !== "waiting") {
-      return tournamentReply(callback, { success: false, error: "Estado do torneio inválido para iniciar." });
-    }
-    if (room.players.length !== room.tournament.humanSlots || room.players.some(player => player.connected === false)) {
-      return tournamentReply(callback, { success: false, error: "Ainda faltam participantes conectados para preencher a sala." });
-    }
-    if (room.players.some(player => !player.club)) {
-      return tournamentReply(callback, { success: false, error: "Todos os participantes precisam escolher um clube." });
-    }
-
-    const selectedClubs = room.players.map(player => player.club);
-    if (selectedClubs.length !== room.tournament.bracketSlots ||
-        selectedClubs.some(club => !club) ||
-        new Set(selectedClubs.map(club => club.toLowerCase())).size !== selectedClubs.length) {
-      return tournamentReply(callback, { success: false, error: "A lista de jogadores/clubes humanos está incompleta ou contém repetidos." });
-    }
-
-    // ALTERADO AQUI - recebe e valida um único sorteio aleatório feito pelo criador; todos os celulares recebem a mesma ordem.
-    const submittedOrder = Array.isArray(data.bracketOrder) ? data.bracketOrder.map(normalizeClub) : [];
-    const expectedKeys = selectedClubs.map(club => club.toLocaleLowerCase("pt-BR")).sort();
-    const submittedKeys = submittedOrder.map(club => club.toLocaleLowerCase("pt-BR")).sort();
-    if (submittedOrder.length !== room.tournament.bracketSlots || expectedKeys.some((club, index) => club !== submittedKeys[index])) {
-      return tournamentReply(callback, { success: false, error: "O sorteio recebido está incompleto ou contém clubes inválidos." });
-    }
-    room.tournament.bracketOrder = submittedOrder;
-    // ALTERADO AQUI - V20.73: o servidor registra exclusivamente confrontos PLAYER × PLAYER.
-    room.tournament.matchState = buildTournamentMatchState(room, submittedOrder, room.tournament.phase);
-
-    room.tournament.status = "ready";
-    room.tournament.startedAt = Date.now();
-    room.tournament.syncRevision = Number(room.tournament.syncRevision || 0) + 1;
-    room.players.forEach(player => clearTournamentPresenceTimer(room.code, player.playerId));
-    // ALTERADO AQUI - V20.75: ACK único primeiro; o estado oficial é enviado em seguida por um único evento.
-    const startedRoom = getPublicRoom(room);
-    const revision = room.tournament.syncRevision;
-    tournamentReply(callback, { success: true, room: startedRoom, alreadyStarted: false, revision });
-    setImmediate(() => {
-      const current = rooms.get(room.code);
-      if (current !== room || !current.tournament || current.tournament.status !== "ready" || Number(current.tournament.syncRevision) !== revision) return;
-      const payload = { code: room.code, revision, status: room.tournament.status, room: getPublicRoom(room) };
-      io.to(room.code).emit("tournament_state", payload);
-      io.to(`tournament_observers:${room.code}`).emit("tournament_state", payload);
-      broadcastTournamentList();
-      try {
-        publishTournamentMatchState(room);
-        completeTournamentPhaseIfReady(room);
-      } catch (error) {
-        console.error("Falha ao publicar o estado inicial do torneio:", room.code, error);
-        // O estado READY permanece oficial e pode ser recuperado por tournament_sync_state.
-      }
-    });
-    console.log("Torneio pronto para chaveamento:", room.code, "revisão:", revision);
-  });
-
-  // ALTERADO AQUI - V20.60: recebe resultados por confronto e valida a titularidade do clube.
-  socket.on("tournament_match_result_submit", (data = {}, callback) => {
-    const room = tournamentRoomForSocket(socket, data.code);
-    if (!room || room.tournament.status !== "ready") {
-      return tournamentReply(callback, { success: false, error: "Torneio indisponível para registrar resultado." });
-    }
-    const state = room.tournament.matchState;
-    const matchId = String(data.matchId || "");
-    const match = state && Array.isArray(state.matches) ? state.matches.find(item => item.id === matchId) : null;
-    if (!match || match.status !== "pending") {
-      return tournamentReply(callback, { success: false, error: "Confronto não encontrado, já encerrado ou fora da fase atual." });
-    }
-    const player = room.players.find(item => item.id === socket.id);
-    if (!player) return tournamentReply(callback, { success: false, error: "Participante não identificado nesta sala." });
-    const playerId = String(player.playerId);
-    const isHome = match.homePlayerId && playerId === String(match.homePlayerId);
-    const isAway = match.awayPlayerId && playerId === String(match.awayPlayerId);
-    if (!isHome && !isAway) {
-      return tournamentReply(callback, { success: false, error: "Você não é responsável por nenhum clube deste confronto." });
-    }
-
-    const key = tournamentPrivateResultKey(room.code, match.id);
-    let privateResult = tournamentMatchPrivateResults.get(key);
-    if (match.type === "player_vs_player") {
-      const goalsFor = validTournamentGoals(data.goalsFor);
-      if (goalsFor === null) return tournamentReply(callback, { success: false, error: "Informe um número válido de gols (0 a 20)." });
-      if (!privateResult || !privateResult.submissions) privateResult = { submissions: {}, source: "player_reports" };
-      privateResult.submissions[playerId] = goalsFor;
-      const homeGoals = privateResult.submissions[String(match.homePlayerId)];
-      const awayGoals = privateResult.submissions[String(match.awayPlayerId)];
-      if (homeGoals !== undefined && awayGoals !== undefined) {
-        privateResult.homeScore = homeGoals;
-        privateResult.awayScore = awayGoals;
-        privateResult.source = "both_players_reported";
-        privateResult.completedAt = Date.now();
-        privateResult.winner = homeGoals === awayGoals ? null : (homeGoals > awayGoals ? match.home : match.away);
-        tournamentMatchPrivateResults.set(key, privateResult);
-      } else {
-        tournamentMatchPrivateResults.set(key, privateResult);
-        return tournamentReply(callback, { success: true, accepted: true, waitingForOpponent: true, message: "Seu placar foi recebido. Aguardando a confirmação do outro participante." });
-      }
-    } else {
-      return tournamentReply(callback, { success: false, error: "Este torneio aceita somente confrontos entre dois jogadores humanos." });
-    }
-
-    const phaseCompleted = completeTournamentPhaseIfReady(room);
-    if (!phaseCompleted) {
-      return tournamentReply(callback, { success: true, accepted: true, waitingForPhase: true,
-        message: "Resultado recebido em sigilo. A fase só será publicada quando todos os confrontos forem concluídos." });
-    }
-    return tournamentReply(callback, { success: true, accepted: true, phaseCompleted: true,
-      room: getPublicRoom(room), message: "Fase concluída e resultados publicados pelo servidor." });
-  });
-
-  // ALTERADO AQUI - V20.58: bloqueia snapshots livres enviados pelo navegador.
-  // Os resultados e avanços do Torneio Online serão publicados somente pelo novo fluxo autoritativo do servidor.
-  socket.on("tournament_state_update", (data = {}, callback) => {
-    const room = tournamentRoomForSocket(socket, data.code);
-    if (!room || room.tournament.status !== "ready") {
-      return tournamentReply(callback, { success: false, error: "Torneio indisponível para atualizar o chaveamento." });
-    }
-
-    // Não aceitar placares, vencedores, campeão ou chaveamento completo fornecidos pelo cliente.
-    console.warn("Atualização livre de chaveamento bloqueada:", room.code, "participante", socket.id);
-    return tournamentReply(callback, {
-      success: false,
-      code: "TOURNAMENT_SERVER_AUTHORITY_REQUIRED",
-      error: "Atualização de resultados desativada temporariamente. O servidor precisa validar cada partida antes de publicar a fase."
-    });
-  });
-
-  socket.on("room_state", (data = {}) => {
-    const room = rooms.get(String(data.code || "").toUpperCase());
-    if (!room || room.hostId !== socket.id) return;
-
-    room.state = data.state;
-    socket.to(room.code).emit("room_state_updated", room.state);
-  });
-
-  socket.on("room_message", (data = {}) => {
-    const room = rooms.get(String(data.code || "").toUpperCase());
-    if (!room) return;
-
-    const player = room.players.find(p => p.id === socket.id);
-    if (!player) return;
-
-    socket.to(room.code).emit("room_message", {
-      playerId: player.playerId,
-      playerName: player.name,
-      event: data.event,
-      payload: data.payload
-    });
-  });
-
-  socket.on("leave_room", () => {
-    leavePlayerRoom(socket);
-  });
-
-  socket.on("disconnect", () => {
-    // ALTERADO AQUI - ligas persistentes: presença é informativa; desconectar não interrompe a liga.
-    for (const room of Object.values(pfLeagueStore.leagues || {})) {
-      const p = (room.participants || []).find(x => x.socketId === socket.id && !x.departed);
-      if (p) { p.connected = false; p.socketId = null; room.updatedAt = Date.now(); pfLeaguePersist(); pfLeagueBroadcast(room); }
-    }
-    // ALTERADO AQUI - preserva a vaga/perfil de torneio para permitir reconexão do mesmo celular.
-    markTournamentPlayerDisconnected(socket);
-    leaveObserverRooms(socket);
-    leavePlayerRoom(socket);
-    console.log("Jogador desconectado:", socket.id);
-  });
-});
-
-// ALTERADO AQUI - mantém o participante desconectado reservado por enquanto, para reconexão.
-function markTournamentPlayerDisconnected(socket) {
-  for (const room of rooms.values()) {
-    if (room.mode !== "tournament") continue;
-    const player = room.players.find(item => item.id === socket.id);
-    if (!player) continue;
-    startTournamentPresenceGrace(room, player, "O participante não retornou em até 3 minutos.");
-    sendRoomUpdate(room);
-    broadcastTournamentList();
-    return;
-  }
-}
-
-function leaveObserverRooms(socket) {
-  for (const [code, room] of rooms.entries()) {
-    if (!room.observers || !room.observers.has(socket.id)) continue;
-    room.observers.delete(socket.id);
-    socket.leave(`tournament_observers:${code}`);
-  }
-}
-
-// ALTERADO AQUI - remove jogadores e observadores sem misturar os canais de gameplay.
-function leavePlayerRoom(socket) {
-  for (const [code, room] of rooms.entries()) {
-    if (room.observers && room.observers.has(socket.id)) {
-      room.observers.delete(socket.id);
-      socket.leave(`tournament_observers:${code}`);
-    }
-
-    const index = room.players.findIndex(player => player.id === socket.id);
-    if (index === -1) continue;
-    if (room.mode === "tournament" && room.players[index].connected === false) {
-      sendRoomUpdate(room);
-      broadcastTournamentList();
-      return;
-    }
-
-    const wasHost = room.hostId === socket.id;
-    room.players.splice(index, 1);
-    socket.leave(code);
-
-    if (room.players.length === 0) {
-      // Mantém a sala viva enquanto houver observadores? Não: sem participantes, encerra a sala.
-      rooms.delete(code);
-      io.to(`tournament_observers:${code}`).emit("tournament_room_closed", {
-        code,
-        reason: "O torneio foi encerrado porque não há participantes conectados."
-      });
-      console.log("Sala encerrada:", code);
-      broadcastTournamentList();
-      return;
-    }
-
-    if (wasHost) {
-      room.hostId = room.players[0].id;
-      room.players[0].isHost = true;
-    }
-
-    sendRoomUpdate(room);
-    if (room.mode === "tournament") broadcastTournamentList();
-    return;
-  }
-}
-
+const io = new Server(server, { cors: { origin: process.env.ALLOWED_ORIGIN || '*', methods: ['GET','POST'] } });
 const PORT = process.env.PORT || 3000;
+const rooms = new Map();
+const matches = new Map();
+// DIAGNOSTICO 1X1: contadores temporarios para confirmar recebimento e resposta dos eventos.
+const oneOnOneDiagnostics = { socketConnections:0, createReceived:0, createAckSent:0, joinReceived:0, joinAckSent:0, lastEventAt:null, lastSocketId:null, lastError:null };
+// DIAGNOSTICO DE LIGAS: permite confirmar no /health se criar/entrar chegou ao servidor e se foi persistido.
+const leagueDiagnostics = { createReceived:0, createAckSent:0, joinReceived:0, joinAckSent:0, lastEventAt:null, lastSocketId:null, lastAction:null, lastError:null, lastPersistenceOk:null };
+const FORMATS = new Set([2,4,8,16]);
+// ALTERADO AQUI - histórico permanente de confrontos por identidade dos jogadores.
+// Em hospedagem com disco persistente, configure HISTORY_FILE para o caminho desse disco.
+const HISTORY_FILE = process.env.HISTORY_FILE || path.join(__dirname,'data','rivalry-history.json');
+// ALTERADO AQUI - estatísticas oficiais dos perfis, persistidas por identidade entre aparelhos e reinicializações.
+const PROFILE_STATS_FILE = process.env.PROFILE_STATS_FILE || path.join(__dirname,'data','profile-stats.json');
+// ALTERADO AQUI - ligas passam a ser armazenadas no PostgreSQL do Neon, fora do disco temporário do Render.
+const DATABASE_URL = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL;
+if (!DATABASE_URL) throw new Error('Configure DATABASE_URL nas variáveis de ambiente do Render.');
+const db = new Pool({ connectionString:DATABASE_URL, ssl:{rejectUnauthorized:false}, max:5, idleTimeoutMillis:30000, connectionTimeoutMillis:15000 });
+let leagues = {};
+let leagueSaveQueue = Promise.resolve();
+async function initializeLeagueStorage(){
+ await db.query(`CREATE TABLE IF NOT EXISTS penalty_master_storage (storage_key TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+ const result=await db.query('SELECT payload FROM penalty_master_storage WHERE storage_key=$1',['leagues']);
+ if(result.rows.length && result.rows[0].payload && typeof result.rows[0].payload==='object'){
+  leagues=result.rows[0].payload;
+ }else{
+  // Migração única: importa o JSON local antigo somente quando o Neon ainda não tem registro.
+  const legacyFile=process.env.LEAGUES_FILE || path.join(__dirname,'data','leagues.json');
+  try{if(fs.existsSync(legacyFile)){const parsed=JSON.parse(fs.readFileSync(legacyFile,'utf8'));if(parsed&&typeof parsed==='object')leagues=parsed;}}catch(error){console.error('Falha ao importar ligas locais:',error.message);}
+  await db.query(`INSERT INTO penalty_master_storage(storage_key,payload) VALUES($1,$2::jsonb) ON CONFLICT(storage_key) DO NOTHING`,['leagues',JSON.stringify(leagues)]);
+ }
+ // Partidas ativas usam sockets temporários e são liberadas após reinício; cadastro, membros e resultados permanecem.
+ Object.values(leagues).forEach(league=>{if(league&&league.activeMatches)league.activeMatches={};});
+ await persistLeagues();
+ console.log(`Neon conectado; ${Object.keys(leagues).length} liga(s) carregada(s).`);
+}
+function persistLeagues(){
+ const snapshot=JSON.stringify(leagues);
+ leagueSaveQueue=leagueSaveQueue.then(()=>db.query(`INSERT INTO penalty_master_storage(storage_key,payload,updated_at) VALUES($1,$2::jsonb,NOW()) ON CONFLICT(storage_key) DO UPDATE SET payload=EXCLUDED.payload,updated_at=NOW()`,['leagues',snapshot]));
+ return leagueSaveQueue.then(()=>{leagueDiagnostics.lastPersistenceOk=true;return true;}).catch(error=>{leagueDiagnostics.lastPersistenceOk=false;leagueDiagnostics.lastError=String(error?.stack||error);console.error('Falha ao salvar ligas no Neon:',error.message);return false;});
+}
+function publicLeague(league){ return {id:league.id,name:league.name,maxPlayers:league.maxPlayers,players:league.players.map(p=>({playerKey:p.playerKey,name:p.name,profilePhoto:p.profilePhoto||''})),settings:league.settings,createdAt:league.createdAt,hostKey:league.hostKey,status:league.status}; }
+// ALTERADO AQUI - envia ao navegador tanto ligas abertas com vagas quanto ligas oficialmente iniciadas, para alimentar as abas DISPONÍVEIS e EM ANDAMENTO.
+function leagueList(){ return Object.values(leagues).filter(l=>(l.status==='open'&&l.players.length<l.maxPlayers)||l.status==='active').map(publicLeague); }
+// ALTERADO AQUI - classificação e registro permanente dos resultados da Liga.
+function ensureLeagueData(league){
+ if(!Array.isArray(league.matches))league.matches=[];
+ if(!league.activeMatches||typeof league.activeMatches!=="object")league.activeMatches={};
+ league.players.forEach(p=>{if(!p.stats)p.stats={points:0,v8:0,wins:0,tc:0,ts:0,saldo:0,draws:0,losses:0};});
+}
+// ALTERADO AQUI - meta individual: duas partidas por cada outro participante.
+function leagueTarget(league){return Math.max(0,2*((league?.players||[]).length-1));}
+function leaguePlayed(league,playerKey){return (league?.matches||[]).filter(m=>m.playerAKey===playerKey||m.playerBKey===playerKey).length;}
+function leagueCanPlay(league,playerKey){ensureLeagueData(league);return league?.status==='active'&&leaguePlayed(league,playerKey)<leagueTarget(league)&&!league.activeMatches[playerKey];}
+function leagueStandings(league){
+ ensureLeagueData(league);
+ return [...league.players].sort((a,b)=>(b.stats.points-a.stats.points)||(b.stats.v8-a.stats.v8)||(b.stats.wins-a.stats.wins)||(b.stats.tc-a.stats.tc)||(a.stats.ts-b.stats.ts)||(b.stats.saldo-a.stats.saldo))
+ .map((p,i)=>({position:i+1,playerKey:p.playerKey,name:p.name,stats:{...p.stats}}));
+}
+function publicLeagueRoom(league){league.settings={...normalizeTournamentSettings(league.settings),timeMode:'tempo'};return {...publicLeague(league),standings:leagueStandings(league),matches:league.matches||[]};}
+// ALTERADO AQUI - registra estatísticas individuais das partidas 1X1 sem misturar com Liga/Torneio.
+function recordOneOnOneResult(room,match,result){
+ if(!room?.oneOnOne||match?.oneOnOneStatsRecorded)return;
+ const a=match.participants?.[0],b=match.participants?.[1];
+ if(!a?.playerKey||!b?.playerKey)return;
+ const scoreA=Math.max(0,Number(result.scoreA)||0),scoreB=Math.max(0,Number(result.scoreB)||0);
+ const winnerSlot=result.winnerSlot===null?null:Number(result.winnerSlot);
+ if(winnerSlot!==null&&winnerSlot!==0&&winnerSlot!==1)return;
+ const statsA=profileStatsFor(a.playerKey,a.profileStats||{});
+ const statsB=profileStatsFor(b.playerKey,b.profileStats||{});
+ statsA.oneOnOneBallsFor+=scoreA;statsA.oneOnOneBallsAgainst+=scoreB;
+ statsB.oneOnOneBallsFor+=scoreB;statsB.oneOnOneBallsAgainst+=scoreA;
+ if(winnerSlot===0){
+  statsA.wins1v1++;statsA.streak1v1++;
+  statsB.losses1v1++;statsB.streak1v1=0;
+ }else if(winnerSlot===1){
+  statsB.wins1v1++;statsB.streak1v1++;
+  statsA.losses1v1++;statsA.streak1v1=0;
+ }else{
+  statsA.draws1v1++;statsB.draws1v1++;
+  statsA.streak1v1++;statsB.streak1v1++;
+ }
+ savedProfileStats[a.playerKey]=statsA;savedProfileStats[b.playerKey]=statsB;
+ a.profileStats=statsA;b.profileStats=statsB;
+ persistProfileStats();
+ // Atualiza os dois aparelhos imediatamente e mantém o perfil sincronizado no servidor.
+ [ [a,statsA,0], [b,statsB,1] ].forEach(([participant,stats,slot])=>{
+  const roomPlayer=room.players.find(p=>p.playerKey===participant.playerKey);
+  if(roomPlayer)roomPlayer.profileStats=stats;
+  const targetId=match.players?.[slot]||roomPlayer?.id||participant.id;
+  if(targetId)io.to(targetId).emit('profile:stats:update',{playerKey:participant.playerKey,stats});
+ });
+ match.oneOnOneStatsRecorded=true;
+}
+function recordLeagueResult(room,match,result){
+ if(!room?.leagueId||match?.leagueResultRecorded)return;
+ const league=leagues[room.leagueId];if(!league)return;ensureLeagueData(league);
+ const a=match.participants?.[0],b=match.participants?.[1];if(!a?.playerKey||!b?.playerKey)return;
+ const pa=league.players.find(p=>p.playerKey===a.playerKey),pb=league.players.find(p=>p.playerKey===b.playerKey);if(!pa||!pb)return;
+ // ALTERADO AQUI - preserva empate (winnerSlot null) para pontuar ambos os jogadores corretamente.
+ let scoreA=Math.max(0,Number(result.scoreA)||0),scoreB=Math.max(0,Number(result.scoreB)||0);const winnerSlot=result.winnerSlot===null?null:Number(result.winnerSlot),type=String(result.type||'score');
+ // Desistência: 3x0 quando o vencedor está empatando ou perdendo; placar já favorável é preservado.
+ if(type==='forfeit'&&winnerSlot===0&&scoreA<=scoreB){scoreA=3;scoreB=0;}
+ if(type==='forfeit'&&winnerSlot===1&&scoreB<=scoreA){scoreA=0;scoreB=3;}
+ pa.stats.tc+=scoreA;pa.stats.ts+=scoreB;pa.stats.saldo=pa.stats.tc-pa.stats.ts;
+ pb.stats.tc+=scoreB;pb.stats.ts+=scoreA;pb.stats.saldo=pb.stats.tc-pb.stats.ts;
+ if(type==='forfeit'||type==='black-ball-forfeit'){if(winnerSlot===0){pa.stats.points+=3;pa.stats.wins++;pb.stats.losses++;}else if(winnerSlot===1){pb.stats.points+=3;pb.stats.wins++;pa.stats.losses++;}}
+ else if(winnerSlot===0||winnerSlot===1){const w=winnerSlot===0?pa:pb,l=winnerSlot===0?pb:pa;if(Math.max(scoreA,scoreB)>=8&&Math.min(scoreA,scoreB)===0){w.stats.points+=10;w.stats.v8++;}else w.stats.points+=5;w.stats.wins++;l.stats.losses++;}
+ else{pa.stats.points++;pb.stats.points++;pa.stats.draws++;pb.stats.draws++;}
+ // ALTERADO AQUI - atualiza estatísticas individuais da modalidade Liga no perfil persistente.
+ const statsA=profileStatsFor(a.playerKey,{}),statsB=profileStatsFor(b.playerKey,{});
+ statsA.leagueBallsFor+=scoreA;statsA.leagueBallsAgainst+=scoreB;statsB.leagueBallsFor+=scoreB;statsB.leagueBallsAgainst+=scoreA;
+ if(type==='forfeit'&&winnerSlot!==0&&winnerSlot!==1){statsA.leagueDraws++;statsB.leagueDraws++;}
+ else if(winnerSlot===0){statsA.leagueWins++;statsB.leagueLosses++;}
+ else if(winnerSlot===1){statsB.leagueWins++;statsA.leagueLosses++;}
+ else{statsA.leagueDraws++;statsB.leagueDraws++;}
+ savedProfileStats[a.playerKey]=statsA;savedProfileStats[b.playerKey]=statsB;persistProfileStats();
+ // ALTERADO AQUI - libera os dois jogadores e registra o resultado apenas uma vez.
+ if(league.activeMatches){delete league.activeMatches[a.playerKey];delete league.activeMatches[b.playerKey];}
+ match.leagueResultRecorded=true;league.matches.push({id:match.id,date:new Date().toISOString(),playerA:a.name,playerB:b.name,playerAKey:a.playerKey,playerBKey:b.playerKey,scoreA,scoreB,winnerSlot:Number.isInteger(winnerSlot)?winnerSlot:null,winnerKey:winnerSlot===0?a.playerKey:winnerSlot===1?b.playerKey:null,loserKey:winnerSlot===0?b.playerKey:winnerSlot===1?a.playerKey:null,type});
+ persistLeagues();
+ league.players.forEach(p=>{if(p.playerKey===a.playerKey||p.playerKey===b.playerKey){const member=p; if(member.socketId)io.to(member.socketId).emit('profile:stats:update',{playerKey:member.playerKey,stats:profileStatsFor(member.playerKey,{})});}});
+ const update=publicLeagueRoom(league);
+ io.to(league.id).emit('league:updated',update);
+ // ALTERADO AQUI - envio direto aos dois participantes evita depender somente da sala Socket.IO.
+ league.players.forEach(p=>{if(p.socketId)io.to(p.socketId).emit('league:updated',update);});
+}
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`PÊNALTI MASTER online na porta ${PORT}`);
+
+let savedProfileStats = {};
+try { if(fs.existsSync(PROFILE_STATS_FILE)){ const parsed=JSON.parse(fs.readFileSync(PROFILE_STATS_FILE,'utf8')); if(parsed&&typeof parsed==='object')savedProfileStats=parsed; } } catch(error){ console.error('Falha ao carregar estatísticas dos perfis:',error.message); }
+function persistProfileStats(){ try { fs.mkdirSync(path.dirname(PROFILE_STATS_FILE),{recursive:true}); const temp=PROFILE_STATS_FILE+'.tmp'; fs.writeFileSync(temp,JSON.stringify(savedProfileStats)); fs.renameSync(temp,PROFILE_STATS_FILE); } catch(error){ console.error('Falha ao salvar estatísticas dos perfis:',error.message); } }
+// ALTERADO AQUI - limpa estatísticas competitivas do servidor uma única vez nesta entrega, preservando os perfis/identidades.
+const CLEAN_STATS_RELEASE='2026-11-25-base-clean-02';
+const PROFILE_STATS_RESET_FILE=process.env.PROFILE_STATS_RESET_FILE||path.join(__dirname,'data','profile-stats-reset-version.json');
+try{
+ let resetVersion='';if(fs.existsSync(PROFILE_STATS_RESET_FILE))resetVersion=String(JSON.parse(fs.readFileSync(PROFILE_STATS_RESET_FILE,'utf8')).version||'');
+ if(resetVersion!==CLEAN_STATS_RELEASE){
+  Object.keys(savedProfileStats).forEach(key=>{savedProfileStats[key]=normalizeProfileStats({});});
+  persistProfileStats();fs.mkdirSync(path.dirname(PROFILE_STATS_RESET_FILE),{recursive:true});
+  fs.writeFileSync(PROFILE_STATS_RESET_FILE,JSON.stringify({version:CLEAN_STATS_RELEASE,resetAt:new Date().toISOString()}));
+ }
+}catch(error){console.error('Falha ao aplicar limpeza única das estatísticas:',error.message);}
+
+function profileStatsFor(playerKey,fallback={}){ return normalizeProfileStats(savedProfileStats[String(playerKey||'')]||fallback); }
+function sendProfileStats(socket,player){ if(player?.playerKey)socket.emit('profile:stats:update',{playerKey:player.playerKey,stats:profileStatsFor(player.playerKey,player.profileStats||{})}); }
+let rivalryHistory = {};
+try { if(fs.existsSync(HISTORY_FILE)){ const parsed=JSON.parse(fs.readFileSync(HISTORY_FILE,'utf8')); if(parsed&&typeof parsed==='object')rivalryHistory=parsed; } } catch(error){ console.error('Falha ao carregar histórico de confrontos:',error.message); }
+function persistRivalryHistory(){
+ try { fs.mkdirSync(path.dirname(HISTORY_FILE),{recursive:true}); const temp=HISTORY_FILE+'.tmp'; fs.writeFileSync(temp,JSON.stringify(rivalryHistory)); fs.renameSync(temp,HISTORY_FILE); }
+ catch(error){ console.error('Falha ao salvar histórico de confrontos:',error.message); }
+}
+function normalizeProfileStats(value={}){
+ const keys=['tournamentWins','tournamentLosses','tournamentMatchWins','tournamentMatchLosses','leagueRelegated','wins1v1','losses1v1','draws1v1','oneOnOneBallsFor','oneOnOneBallsAgainst','streak1v1','first','second','third','leagueFirst','leagueSecond','leagueThird','leagueWins','leagueLosses','leagueDraws','leagueBallsFor','leagueBallsAgainst','tournamentBallsFor','tournamentBallsAgainst','streak','ballsFor','ballsAgainst'];const out={};
+ keys.forEach(key=>{const n=Number(value[key]);out[key]=Number.isFinite(n)&&n>=0?Math.floor(n):0;});return out;
+}
+function rivalryPairKey(keyA,keyB){return [String(keyA||''),String(keyB||'')].sort().join('::');}
+function recordRivalryMatch(match,{scoreA=0,scoreB=0,winnerSlot=null,type='score'}={}){
+ if(!match||match.historyRecorded)return;
+ const a=match.participants?.[0],b=match.participants?.[1];
+ if(!a?.playerKey||!b?.playerKey||a.playerKey===b.playerKey)return;
+ const pair=rivalryPairKey(a.playerKey,b.playerKey);
+ const sameOrder=String(a.playerKey)<=String(b.playerKey);
+ const record={id:crypto.randomBytes(8).toString('hex'),date:new Date().toISOString(),playerA:sameOrder?a.name:b.name,playerB:sameOrder?b.name:a.name,playerKeyA:sameOrder?a.playerKey:b.playerKey,playerKeyB:sameOrder?b.playerKey:a.playerKey,scoreA:sameOrder?(Number(scoreA)||0):(Number(scoreB)||0),scoreB:sameOrder?(Number(scoreB)||0):(Number(scoreA)||0),winnerKey:winnerSlot===0?a.playerKey:winnerSlot===1?b.playerKey:null,type,code:match.code,bracketMatchId:match.bracketMatchId};
+ if(!Array.isArray(rivalryHistory[pair]))rivalryHistory[pair]=[];
+ rivalryHistory[pair].push(record);match.historyRecorded=true;persistRivalryHistory();
+}
+
+app.get('/health', (_req,res) => res.json({ ok:true, service:'8ball-tournament', rooms:rooms.size, matches:matches.size, leagues:Object.keys(leagues).length, rivalryPairs:Object.keys(rivalryHistory).length, oneOnOneDiagnostics:{...oneOnOneDiagnostics}, leagueDiagnostics:{...leagueDiagnostics} }));
+app.use(express.static(path.join(__dirname,'public')));
+function code(){ let value; do { value=crypto.randomBytes(4).toString('hex').slice(0,6).toUpperCase(); } while(rooms.has(value)); return value; }
+function safeName(value){ const name=String(value || 'JOGADOR').trim().replace(/[<>]/g,'').slice(0,18); return name || 'JOGADOR'; }
+// ALTERADO AQUI - valida e limita a foto de perfil enviada ao torneio.
+function safeProfilePhoto(value){
+ const photo=String(value||"").trim();
+ if(photo.length>450000)return "";
+ if(/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(photo))return photo;
+ return photo.length<=2048&&/^https:\/\/[^\s"'<>]+$/i.test(photo)?photo:"";
+}
+// ALTERADO AQUI - normaliza a duração uma única vez no servidor para todos os participantes.
+function normalizeTournamentSettings(settings={}){
+ const timeMode=settings.timeMode==='tempo'?'tempo':'individual';
+ const rawMinutes=Number(settings.minutes);
+ const minutes=Number.isInteger(rawMinutes)?Math.max(1,Math.min(60,rawMinutes)):10;
+ return {timeMode,minutes,guide:settings.guide!==false};
+}
+function publicRoom(room){ return { code:room.code, size:room.size, hostId:room.hostId, players:room.players.map(p=>({id:p.id,name:p.name,playerKey:p.playerKey||'',profileStats:normalizeProfileStats(p.profileStats),profilePhoto:p.profilePhoto||''})), started:room.started, bracket:room.bracket, settings:room.settings }; }
+// ALTERADO AQUI - mantém o socket atual ligado ao participante estável após reconexão.
+function rebindRoomPlayer(room,playerKey,socket){
+ if(!playerKey)return null;
+ const player=room.players.find(p=>p.playerKey===playerKey);
+ if(!player)return null;
+ const oldId=player.id;player.id=socket.id;socket.join(room.code);
+ if(room.hostId===oldId)room.hostId=socket.id;
+ const updateBracket=entry=>{
+  if(!entry||typeof entry!=="object")return;
+  if(entry.playerKey===playerKey)entry.id=socket.id;
+  Object.values(entry).forEach(value=>{if(Array.isArray(value))value.forEach(updateBracket);else if(value&&typeof value==="object")updateBracket(value);});
+ };
+ updateBracket(room.bracket);
+ return player;
+}
+function broadcast(room){ io.to(room.code).emit('tournament:room-update',publicRoom(room)); }
+function makeBracket(players){
+ const shuffled=players.map(p=>({id:p.id,name:p.name,playerKey:p.playerKey||"",profileStats:normalizeProfileStats(p.profileStats),profilePhoto:p.profilePhoto||""}));
+ for(let i=shuffled.length-1;i>0;i--){const j=crypto.randomInt(i+1);[shuffled[i],shuffled[j]]=[shuffled[j],shuffled[i]];}
+ const rounds=[];let current=shuffled;let roundIndex=0;
+ while(current.length>=2){
+  const matchesInRound=[];
+  for(let i=0;i<current.length;i+=2){
+   const a=current[i],b=current[i+1];
+   matchesInRound.push({matchId:`R${roundIndex}M${i/2}`,a,b,winner:null});
+  }
+  rounds.push({matches:matchesInRound});
+  current=matchesInRound.map((_,i)=>({id:null,name:'Vencedor '+(i+1)}));
+  roundIndex++;
+ }
+ return rounds;
+}
+function replyError(ack,message){ if(typeof ack==='function')ack({ok:false,error:{message}}); }
+function getRoom(codeValue){return rooms.get(String(codeValue||'').trim().toUpperCase());}
+function findBracketMatch(room,matchId){
+ if(!room?.bracket)return null;
+ for(let roundIndex=0;roundIndex<room.bracket.length;roundIndex++){
+  const round=room.bracket[roundIndex];
+  const matchIndex=(round.matches||[]).findIndex(item=>item.matchId===matchId);
+  if(matchIndex>=0)return {match:round.matches[matchIndex],roundIndex,matchIndex};
+ }
+ return null;
+}
+function emitBracket(room){if(room)io.to(room.code).emit('tournament:bracket-update',{code:room.code,bracket:room.bracket});}
+function awardFinalTournamentStats(room,match,winnerSlot){
+ if(!room||!match||match.statsAwarded||winnerSlot!==0&&winnerSlot!==1)return;
+ const sides=[match.a,match.b];
+ sides.forEach((participant,slot)=>{
+  const key=String(participant?.playerKey||'');if(!key)return;
+  const roomPlayer=room.players.find(p=>p.playerKey===key);
+  const stats=profileStatsFor(key,roomPlayer?.profileStats||participant.profileStats||{});
+  if(slot===winnerSlot){stats.tournamentWins++;stats.first++;stats.streak++;}
+  else{stats.tournamentLosses++;stats.second++;stats.streak=0;}
+  savedProfileStats[key]=stats;
+  if(roomPlayer)roomPlayer.profileStats=stats;
+  participant.profileStats=stats;
+  const targetId=roomPlayer?.id||participant.id;
+  if(targetId)io.to(targetId).emit('profile:stats:update',{playerKey:key,stats});
+ });
+ match.statsAwarded=true;
+ persistProfileStats();
+}
+function completeBracketMatch(room,match,roundIndex,matchIndex,options={}){
+ if(!room||!match||match.completed)return null;
+ const winnerSlot=options.winnerSlot===0||options.winnerSlot===1?options.winnerSlot:null;
+ const winner=winnerSlot===null?null:match[winnerSlot===0?'a':'b'];
+ match.winner=winner?{...winner}:null;
+ match.winnerId=winner?.id??null;
+ match.winnerName=winner?.name??null;
+ if(options.scoreA!==undefined&&options.scoreA!==null)match.scoreA=Number(options.scoreA)||0;
+ if(options.scoreB!==undefined&&options.scoreB!==null)match.scoreB=Number(options.scoreB)||0;
+ match.status=String(options.status||(winner?'FINALIZADA':'ENCERRADA'));
+ match.reason=options.reason||'';
+ match.completed=true;match.ended=true;
+ match.result={type:options.type||'score',winnerSlot,loserSlot:options.loserSlot??(winnerSlot===null?null:1-winnerSlot),scoreA:match.scoreA??null,scoreB:match.scoreB??null};
+ // ALTERADO AQUI - estatísticas de vitórias/derrotas em partidas de Torneio Online, separadas do campeão/vice do torneio.
+ if(winnerSlot!==null&&!match.tournamentMatchStatsAwarded){
+  [match.a,match.b].forEach((participant,slot)=>{const key=String(participant?.playerKey||'');if(!key)return;const roomPlayer=room.players.find(p=>p.playerKey===key);const stats=profileStatsFor(key,roomPlayer?.profileStats||participant.profileStats||{});if(slot===winnerSlot)stats.tournamentMatchWins++;else stats.tournamentMatchLosses++;savedProfileStats[key]=stats;if(roomPlayer)roomPlayer.profileStats=stats;participant.profileStats=stats;const targetId=roomPlayer?.id||participant.id;if(targetId)io.to(targetId).emit('profile:stats:update',{playerKey:key,stats});});
+  match.tournamentMatchStatsAwarded=true;persistProfileStats();
+ }
+ // ALTERADO AQUI - soma encaçapadas a favor/contra em cada partida oficial do torneio, sem duplicar registro.
+ if(!match.tournamentBallsAwarded){
+  const scoreA=Math.max(0,Number(match.scoreA)||0),scoreB=Math.max(0,Number(match.scoreB)||0);
+  [{participant:match.a,forBalls:scoreA,againstBalls:scoreB},{participant:match.b,forBalls:scoreB,againstBalls:scoreA}].forEach(item=>{
+   const key=String(item.participant?.playerKey||'');if(!key)return;
+   const roomPlayer=room.players.find(p=>p.playerKey===key);
+   const stats=profileStatsFor(key,roomPlayer?.profileStats||item.participant.profileStats||{});
+   stats.tournamentBallsFor+=item.forBalls;stats.tournamentBallsAgainst+=item.againstBalls;
+   savedProfileStats[key]=stats;if(roomPlayer)roomPlayer.profileStats=stats;item.participant.profileStats=stats;
+   const targetId=roomPlayer?.id||item.participant.id;
+   if(targetId)io.to(targetId).emit('profile:stats:update',{playerKey:key,stats});
+  });
+  match.tournamentBallsAwarded=true;persistProfileStats();
+ }
+ // ALTERADO AQUI - estatísticas oficiais só são contabilizadas ao encerrar a FINAL do torneio.
+ if(roundIndex===room.bracket.length-1&&winnerSlot!==null)awardFinalTournamentStats(room,match,winnerSlot);
+ if(winner&&roundIndex+1<room.bracket.length){
+  const nextRound=room.bracket[roundIndex+1];
+  const nextMatch=nextRound.matches[Math.floor(matchIndex/2)];
+  if(nextMatch){const side=matchIndex%2===0?'a':'b';nextMatch[side]={...winner};}
+ }
+ emitBracket(room);
+ return {winner:match.winner,bracket:room.bracket,result:match.result};
+}
+// ALTERADO AQUI - controla 2 minutos de inatividade por participante, no relógio do servidor.
+const INACTIVITY_LIMIT_MS=120000;
+function clearMatchInactivity(match){
+ if(!match?.inactivityTimers)return;
+ match.inactivityTimers.forEach(timer=>{if(timer)clearTimeout(timer);});
+ match.inactivityTimers=[null,null];
+}
+function finishMatchByInactivity(match,loserSlot){
+ if(!match||match.ended)return;
+ const now=Date.now(),winnerSlot=loserSlot===0?1:0;
+ const room=getRoom(match.code);
+ // No 1x1, o primeiro jogador cujo relógio expira perde por desistência.
+ // Não transformar essa situação em empate só porque o adversário também ficou sem interagir.
+ const bothInactive=!room?.oneOnOne && now-(match.lastActivity?.[winnerSlot]||0)>=INACTIVITY_LIMIT_MS;
+ const finalWinnerSlot=room?.oneOnOne?winnerSlot:(bothInactive?null:winnerSlot);
+ match.ended=true;clearMatchInactivity(match);
+ const scoreA=Array.isArray(match.state?.pottedBy?.[0])?match.state.pottedBy[0].length:0;
+ const scoreB=Array.isArray(match.state?.pottedBy?.[1])?match.state.pottedBy[1].length:0;
+ recordRivalryMatch(match,{scoreA,scoreB,winnerSlot:finalWinnerSlot,type:'forfeit'});
+ let completed=null;
+ if(room?.oneOnOne)recordOneOnOneResult(room,match,{scoreA,scoreB,winnerSlot:finalWinnerSlot,type:'forfeit'});
+ if(room&&!room.oneOnOne){
+  const found=findBracketMatch(room,match.bracketMatchId);
+  if(found)completed=completeBracketMatch(room,found.match,found.roundIndex,found.matchIndex,{
+   winnerSlot:finalWinnerSlot,type:'forfeit',status:bothInactive?'ENCERRADA POR INATIVIDADE':'ENCERRADA POR DESISTÊNCIA',
+   reason:bothInactive?'Ambos os jogadores ficaram inativos.':'DESISTÊNCIA',loserSlot,
+   scoreA:Array.isArray(match.state?.pottedBy?.[0])?match.state.pottedBy[0].length:0,
+   scoreB:Array.isArray(match.state?.pottedBy?.[1])?match.state.pottedBy[1].length:0
+  });
+ }
+ const result={matchId:match.id,bracketMatchId:match.bracketMatchId,code:match.code,loserSlot,winnerSlot:finalWinnerSlot,winner:completed?.winner||null,bothInactive:room?.oneOnOne?false:bothInactive,bracket:room?.bracket||null};
+ if(room?.leagueId)recordLeagueResult(room,match,{scoreA,scoreB,winnerSlot:finalWinnerSlot,type:'forfeit'});
+ match.forfeit=result;
+ io.to(match.id).emit('match:forfeit',result);
+ // Emissão direta aos sockets dos participantes como fallback de sincronização.
+ (match.players||[]).filter(Boolean).forEach(socketId=>io.to(socketId).emit('match:forfeit',result));
+}
+function resetMatchInactivity(match,slot){
+ if(!match||match.ended||!match.started||slot<0||slot>1)return;
+ if(!Array.isArray(match.lastActivity))match.lastActivity=[Date.now(),Date.now()];
+ if(!Array.isArray(match.inactivityTimers))match.inactivityTimers=[null,null];
+ match.lastActivity[slot]=Date.now();
+ if(match.inactivityTimers[slot])clearTimeout(match.inactivityTimers[slot]);
+ match.inactivityTimers[slot]=setTimeout(()=>finishMatchByInactivity(match,slot),INACTIVITY_LIMIT_MS);
+}
+io.on('connection',socket=>{
+ oneOnOneDiagnostics.socketConnections++;
+ socket.on('oneOnOne:ping',(data={},ack)=>{ if(typeof ack==='function')ack({ok:true,service:'8ball-tournament',diagnostic:'oneOnOne-v1',socketId:socket.id}); });
+ // ALTERADO AQUI - lista pública das ligas abertas e disponíveis para entrada.
+ socket.on('league:list',(_data={},ack)=>{ const items=Object.values(leagues).filter(l=>l.status!=='deleted'&&l.status!=='finished').map(publicLeague); if(typeof ack==='function')ack({ok:true,leagues:items}); socket.emit('league:list:update',items); });
+ // ALTERADO AQUI - modo espectador: qualquer jogador pode consultar uma liga sem se tornar participante; apenas recebe snapshots/atualizações.
+ socket.on('league:watch',(data={},ack)=>{ const league=leagues[String(data.id||'')]; if(!league||league.status==='deleted'||league.status==='finished')return replyError(ack,'Liga não disponível para visualização.'); socket.join(league.id); if(typeof ack==='function')ack({ok:true,league:publicLeagueRoom(league),viewOnly:true}); });
+ socket.on('league:watch:leave',(data={},ack)=>{const id=String(data.id||'');if(id)socket.leave(id);if(typeof ack==='function')ack({ok:true});});
+ // ALTERADO AQUI - retorna somente ligas não removidas em que este jogador participa.
+ socket.on('league:mine',(data={},ack)=>{
+  const key=String(data.playerKey||'');
+  if(!key)return replyError(ack,'Identidade do jogador não encontrada.');
+  const items=Object.values(leagues).filter(l=>l.status!=='deleted'&&l.players.some(p=>p.playerKey===key)).map(publicLeagueRoom);
+  if(typeof ack==='function')ack({ok:true,leagues:items});
+ });
+ // ALTERADO AQUI - presença online e dados da classificação ao abrir a Liga.
+ socket.on('league:open',(data={},ack)=>{
+  const league=leagues[String(data.id||'')],key=String(data.playerKey||'');
+  if(!league||!league.players.some(p=>p.playerKey===key))return replyError(ack,'Você não participa desta liga.');
+  const member=league.players.find(p=>p.playerKey===key);
+  member.socketId=socket.id;
+  member.activeLeagueId=league.id;
+  socket.join(league.id);
+  ensureLeagueData(league);
+  persistLeagues();
+  if(typeof ack==='function')ack({ok:true,league:publicLeagueRoom(league),challenges:(league.challenges||[]).filter(c=>c.toKey===key&&c.status==='pending'&&(!c.expiresAt||Date.parse(c.expiresAt)>Date.now()))});
+  // ALTERADO AQUI - garante que todos os sockets conhecidos permaneçam inscritos na sala de atualização.
+  league.players.forEach(p=>{if(p.socketId)io.sockets.sockets.get(p.socketId)?.join(league.id);});
+ });
+ // ALTERADO AQUI - presença ativa somente enquanto o jogador está dentro da sala da Liga.
+ socket.on('league:room:leave',(data={},ack)=>{
+  const league=leagues[String(data.id||'')],key=String(data.playerKey||'');
+  const member=league?.players?.find(p=>p.playerKey===key);
+  if(member&&member.socketId===socket.id){
+   member.activeLeagueId=null;
+   member.socketId=null;
+   socket.leave(league.id);
+   persistLeagues();
+  }
+  if(typeof ack==='function')ack({ok:true});
+ });
+ // ALTERADO AQUI - envio de desafios somente entre jogadores dentro da mesma sala da Liga.
+ socket.on('league:challenge',(data={},ack)=>{
+  const league=leagues[String(data.id||'')],fromKey=String(data.playerKey||''),toKey=String(data.toKey||'');
+  if(!league||!league.players.some(p=>p.playerKey===fromKey)||!league.players.some(p=>p.playerKey===toKey)||fromKey===toKey)return replyError(ack,'Participantes inválidos para o desafio.');
+  const sender=league.players.find(p=>p.playerKey===fromKey);
+  const target=league.players.find(p=>p.playerKey===toKey);
+  if(!leagueCanPlay(league,fromKey))return replyError(ack,'Você já concluiu o limite de '+leagueTarget(league)+' partidas ou já está em uma partida.');
+  if(!leagueCanPlay(league,toKey))return replyError(ack,'Este participante já concluiu o limite de partidas ou está em uma partida.');
+  if(sender.activeLeagueId!==league.id||sender.socketId!==socket.id)return replyError(ack,'Entre na sala da Liga para enviar desafios.');
+  if(target.activeLeagueId!==league.id||!target.socketId||!io.sockets.sockets.has(target.socketId))return replyError(ack,'O jogador não está dentro da sala da Liga no momento.');
+  if(!Array.isArray(league.challenges))league.challenges=[];
+  // ALTERADO AQUI - desafios da Liga expiram automaticamente após 60 segundos.
+  const createdAt=Date.now();
+  const c={id:'C'+crypto.randomBytes(6).toString('hex'),fromKey,toKey,fromName:safeName(data.name),status:'pending',createdAt:new Date(createdAt).toISOString(),expiresAt:new Date(createdAt+60000).toISOString()};
+  league.challenges.push(c);persistLeagues();
+  io.to(target.socketId).emit('league:challenge:incoming',{id:c.id,leagueId:league.id,leagueName:league.name,fromName:c.fromName,expiresAt:c.expiresAt});
+  setTimeout(()=>{
+   const current=leagues[league.id]?.challenges?.find(item=>item.id===c.id);
+   if(!current||current.status!=='pending')return;
+   current.status='expired';persistLeagues();
+   const expiredPayload={id:c.id,leagueId:league.id};
+   if(target.socketId)io.to(target.socketId).emit('league:challenge:expired',expiredPayload);
+   io.to(league.id).emit('league:challenge:expired',expiredPayload);
+  },60000);
+  if(typeof ack==='function')ack({ok:true,expiresAt:c.expiresAt});
+ });
+ // ALTERADO AQUI - aceite do desafio cria uma sala online que usa o fluxo de mesa já existente.
+ socket.on('league:challenge:respond',(data={},ack)=>{
+  const league=leagues[String(data.leagueId||'')],key=String(data.playerKey||''),c=league?.challenges?.find(x=>x.id===String(data.challengeId||''));
+  if(!league||!c||c.toKey!==key||c.status!=='pending')return replyError(ack,'Desafio indisponível.');
+  if(c.expiresAt&&Date.parse(c.expiresAt)<=Date.now()){c.status='expired';persistLeagues();return replyError(ack,'O prazo de 1 minuto deste desafio terminou.');}
+  c.status=data.accept?'accepted':'ignored';
+  if(!data.accept){persistLeagues();if(typeof ack==='function')ack({ok:true,ignored:true});return;}
+  const a=league.players.find(p=>p.playerKey===c.fromKey),b=league.players.find(p=>p.playerKey===c.toKey);
+  if(!a?.socketId||!b?.socketId)return replyError(ack,'Um dos jogadores não está conectado. Envie o desafio novamente.');
+  if(!leagueCanPlay(league,c.fromKey)||!leagueCanPlay(league,c.toKey))return replyError(ack,'Um dos participantes já atingiu o limite de partidas ou iniciou outro confronto.');
+  const roomCode=code(),participants=[{id:a.socketId,name:a.name,playerKey:a.playerKey,profilePhoto:a.profilePhoto||''},{id:b.socketId,name:b.name,playerKey:b.playerKey,profilePhoto:b.profilePhoto||''}];
+  league.activeMatches[a.playerKey]=roomCode;league.activeMatches[b.playerKey]=roomCode;
+  const room={code:roomCode,size:2,hostId:a.socketId,players:participants.map(x=>({...x,profileStats:{}})),started:true,bracket:makeBracket(participants),settings:league.settings,leagueId:league.id};
+  room.bracket[0].matches[0].matchId='R0M0';rooms.set(roomCode,room);
+  const payload={code:roomCode,players:room.players.map(x=>({id:x.id,name:x.name,playerKey:x.playerKey})),bracket:room.bracket,settings:room.settings,leagueId:league.id};
+  io.to(a.socketId).emit('league:match:ready',payload);io.to(b.socketId).emit('league:match:ready',payload);persistLeagues();
+  if(typeof ack==='function')ack({ok:true,started:true});
+ });
+
+ // ALTERADO AQUI - cria liga com o criador inscrito automaticamente e vagas limitadas.
+ socket.on('league:create',async (data={},ack)=>{
+  leagueDiagnostics.createReceived++;leagueDiagnostics.lastEventAt=new Date().toISOString();leagueDiagnostics.lastSocketId=socket.id;leagueDiagnostics.lastAction='create';leagueDiagnostics.lastError=null;
+  const maxPlayers=Number(data.maxPlayers);
+  // ALTERADO AQUI - permite criar ligas com 2 participantes, mantendo o limite máximo de 16.
+  if(!Number.isInteger(maxPlayers)||maxPlayers<2||maxPlayers>16)return replyError(ack,'A liga deve ter de 2 a 16 participantes.');
+  const playerKey=String(data.playerKey||'').slice(0,100);if(!playerKey)return replyError(ack,'Identidade do criador não encontrada.');
+  const leagueName=String(data.name||'').replace(/[<>]/g,'').trim().slice(0,32);if(!leagueName)return replyError(ack,'Informe um nome para a Liga.');
+  if(Object.values(leagues).some(l=>l.status!=='deleted'&&String(l.name||'').trim().toLocaleLowerCase('pt-BR')===leagueName.toLocaleLowerCase('pt-BR')))return replyError(ack,'Já existe uma Liga com esse nome. Escolha outro nome.');
+  const id='L'+crypto.randomBytes(6).toString('hex').toUpperCase();
+  // ALTERADO AQUI - o mesmo jogador pode criar várias Ligas; cada Liga precisa ter nome exclusivo.
+  const league={id,name:leagueName,maxPlayers,hostKey:playerKey,players:[{playerKey,name:safeName(data.namePlayer),profilePhoto:safeProfilePhoto(data.profilePhoto)}],settings:{...normalizeTournamentSettings(data.settings),timeMode:'tempo'},createdAt:new Date().toISOString(),status:'open'};
+  // ALTERADO AQUI - criador entra imediatamente na sala Socket.IO da Liga para receber atualizações compartilhadas.
+  league.players[0].socketId=socket.id;socket.join(id);
+  leagues[id]=league;
+  if(!await persistLeagues()){
+   delete leagues[id];socket.leave(id);
+   const message='Não foi possível salvar a Liga no servidor. Verifique o armazenamento persistente do Render.';
+   leagueDiagnostics.lastError=message;
+   if(typeof ack==='function')ack({ok:false,error:{message}});
+   return;
+  }
+  if(typeof ack==='function'){ack({ok:true,league:publicLeague(league)});leagueDiagnostics.createAckSent++;}
+  io.emit('league:list:update',leagueList());io.to(id).emit('league:updated',publicLeagueRoom(league));
+ });
+ // ALTERADO AQUI - entrada direta pela lista; o servidor impede vagas excedentes e duplicidade.
+ socket.on('league:join',async (data={},ack)=>{
+  leagueDiagnostics.joinReceived++;leagueDiagnostics.lastEventAt=new Date().toISOString();leagueDiagnostics.lastSocketId=socket.id;leagueDiagnostics.lastAction='join';leagueDiagnostics.lastError=null;
+  const league=leagues[String(data.id||'')],playerKey=String(data.playerKey||'').slice(0,100);
+  if(!league||league.status!=='open')return replyError(ack,'Liga indisponível ou já encerrada.');
+  if(!playerKey)return replyError(ack,'Identidade do jogador não encontrada.');
+  if(league.players.some(p=>p.playerKey===playerKey))return replyError(ack,'Você já participa desta Liga.');
+  // ALTERADO AQUI - permite participar de várias Ligas simultaneamente, sem duplicar presença na mesma Liga.
+  if(league.players.length>=league.maxPlayers)return replyError(ack,'Esta liga já está completa.');
+  // ALTERADO AQUI - participante entra na sala de transmissão da Liga assim que confirma a entrada.
+  const joinedPlayer={playerKey,name:safeName(data.name),profilePhoto:safeProfilePhoto(data.profilePhoto),socketId:socket.id};
+  league.players.push(joinedPlayer);socket.join(league.id);
+  if(league.players.length===league.maxPlayers)league.status='full';
+  if(!await persistLeagues()){
+   league.players.pop();league.status='open';socket.leave(league.id);
+   const message='Não foi possível salvar sua entrada na Liga. Tente novamente em instantes.';
+   leagueDiagnostics.lastError=message;
+   if(typeof ack==='function')ack({ok:false,error:{message}});
+   return;
+  }
+  if(typeof ack==='function'){ack({ok:true,league:publicLeague(league)});leagueDiagnostics.joinAckSent++;}
+  io.emit('league:list:update',leagueList());io.to(league.id).emit('league:updated',publicLeagueRoom(league));
+ });
+ // Sincroniza nome e foto do perfil com a identidade oficial da Liga, sem exigir sair/reentrar.
+ socket.on('league:profile:update',(data={},ack)=>{
+  const league=leagues[String(data.id||'')],key=String(data.playerKey||'');
+  const member=league?.players?.find(p=>p.playerKey===key);
+  if(!league||!member)return replyError(ack,'Participante da Liga não encontrado.');
+  member.name=safeName(data.name);member.profilePhoto=safeProfilePhoto(data.profilePhoto);member.socketId=socket.id;socket.join(league.id);
+  // Atualiza nomes em salas ativas e desafios pendentes para evitar nomes antigos.
+  for(const room of rooms.values()){
+   if(room.leagueId!==league.id)continue;
+   const rp=room.players?.find(p=>p.playerKey===key);if(rp){rp.name=member.name;rp.profilePhoto=member.profilePhoto;}
+   if(room.bracket){for(const round of room.bracket)for(const m of round.matches||[]){if(m.a?.playerKey===key)m.a.name=member.name;if(m.b?.playerKey===key)m.b.name=member.name;}}
+  }
+  (league.challenges||[]).forEach(c=>{if(c.fromKey===key)c.fromName=member.name;});
+  persistLeagues();const updated=publicLeagueRoom(league);if(typeof ack==='function')ack({ok:true,league:updated});io.to(league.id).emit('league:updated',updated);league.players.forEach(p=>{if(p.socketId)io.to(p.socketId).emit('league:updated',updated);});io.emit('league:list:update',leagueList());
+ });
+ // ALTERADO AQUI - inicia oficialmente a Liga após confirmação do criador e bloqueia novas entradas.
+ socket.on('league:start',(data={},ack)=>{
+  const league=leagues[String(data.id||'')],playerKey=String(data.playerKey||'');
+  if(!league)return replyError(ack,'Liga não encontrada.');
+  if(league.hostKey!==playerKey)return replyError(ack,'Somente o criador pode iniciar a Liga.');
+  if(league.status==='active')return replyError(ack,'Esta Liga já foi iniciada.');
+  if(league.status!=='full'||league.players.length!==league.maxPlayers)return replyError(ack,'A Liga só pode ser iniciada quando todas as vagas estiverem preenchidas.');
+  ensureLeagueData(league);
+  league.status='active';
+  league.startedAt=new Date().toISOString();
+  persistLeagues();
+  const updated=publicLeagueRoom(league);
+  if(typeof ack==='function')ack({ok:true,league:updated});
+  io.to(league.id).emit('league:updated',updated);
+  league.players.forEach(player=>{if(player.socketId)io.to(player.socketId).emit('league:updated',updated);});
+  io.emit('league:list:update',leagueList());
+ });
+ // ALTERADO AQUI - encerramento ou remoção exclui a liga do armazenamento permanentemente.
+ socket.on('league:delete',(data={},ack)=>{
+  const league=leagues[String(data.id||'')];if(!league)return replyError(ack,'Liga não encontrada.');
+  if(league.hostKey!==String(data.playerKey||''))return replyError(ack,'Somente o criador pode remover ou finalizar a liga.');
+  // ALTERADO AQUI - medalhas do pódio são concedidas apenas ao finalizar oficialmente uma Liga ativa.
+  if(data.action==='finish'){
+   if(league.status!=='active')return replyError(ack,'Somente uma Liga iniciada pode ser finalizada e gerar medalhas.');
+   if(league.podiumAwarded)return replyError(ack,'O pódio desta Liga já foi contabilizado.');
+   ensureLeagueData(league);
+   const target=leagueTarget(league);
+   const pending=league.players.filter(player=>leaguePlayed(league,player.playerKey)!==target);
+   if(pending.length)return replyError(ack,'A Liga ainda não pode ser finalizada. Todos precisam concluir exatamente '+target+' partidas.');
+   const fullStandings=leagueStandings(league);
+   const podium=fullStandings.slice(0,3);
+   podium.forEach((row,index)=>{
+    const key=String(row.playerKey||'');if(!key)return;
+    const stats=profileStatsFor(key,{});
+    if(index===0)stats.leagueFirst++;else if(index===1)stats.leagueSecond++;else if(index===2)stats.leagueThird++;
+    // ALTERADO AQUI - último colocado recebe um rebaixamento, contabilizado uma única vez no encerramento oficial.
+    if(index===fullStandings.length-1)stats.leagueRelegated++;
+    savedProfileStats[key]=stats;
+    const member=league.players.find(p=>p.playerKey===key);
+    if(member?.socketId)io.to(member.socketId).emit('profile:stats:update',{playerKey:key,stats});
+   });
+   league.podiumAwarded=true;league.finalStandings=fullStandings.map((row,index)=>({...row,finalPosition:index+1}));
+   persistProfileStats();
+   // ALTERADO AQUI - prepara a classificação completa e notifica todos os participantes antes da exclusão definitiva.
+   var finalData={id:league.id,name:league.name,players:league.players.map(p=>({playerKey:p.playerKey,name:p.name,profilePhoto:p.profilePhoto||''})),matches:league.matches||[],standings:league.finalStandings};
+   league.players.forEach(player=>{if(player.socketId)io.to(player.socketId).emit('league:finished',finalData);});
+  }else if(data.action!=='remove')return replyError(ack,'Ação de Liga inválida.');
+  delete leagues[league.id];persistLeagues();if(typeof ack==='function')ack({ok:true,deleted:true,podiumAwarded:data.action==='finish',...(data.action==='finish'?{finalData}:{})});io.emit('league:list:update',leagueList());
+ });
+
+ // 1X1 ONLINE: salas reais com código, dois participantes e início automático.
+ socket.on('oneOnOne:create',(data={},ack)=>{
+  oneOnOneDiagnostics.createReceived++;oneOnOneDiagnostics.lastEventAt=new Date().toISOString();oneOnOneDiagnostics.lastSocketId=socket.id;
+  try{
+   const roomCode=code(),playerKey=String(data.playerKey||'');
+   const room={code:roomCode,size:2,hostId:socket.id,players:[{id:socket.id,name:safeName(data.name),playerKey,profileStats:profileStatsFor(playerKey,data.profileStats),profilePhoto:safeProfilePhoto(data.profilePhoto)}],started:false,bracket:null,settings:normalizeTournamentSettings(data.settings),oneOnOne:true};
+   rooms.set(roomCode,room);socket.join(roomCode);sendProfileStats(socket,room.players[0]);
+   const payload=publicRoom(room);if(typeof ack==='function'){ack({ok:true,room:payload});oneOnOneDiagnostics.createAckSent++;}io.to(roomCode).emit('oneOnOne:room:update',payload);
+  }catch(error){oneOnOneDiagnostics.lastError=String(error?.stack||error);console.error('Erro em oneOnOne:create:',error);if(typeof ack==='function')ack({ok:false,error:{message:'Erro interno ao criar sala 1X1.'}});}
+ });
+ socket.on('oneOnOne:join',(data={},ack)=>{
+  oneOnOneDiagnostics.joinReceived++;oneOnOneDiagnostics.lastEventAt=new Date().toISOString();oneOnOneDiagnostics.lastSocketId=socket.id;
+  const room=getRoom(data.code);if(!room||!room.oneOnOne)return replyError(ack,'Sala 1X1 não encontrada. Confira o código.');
+  if(room.started)return replyError(ack,'Esta sala já iniciou a partida.');
+  const playerKey=String(data.playerKey||'');
+  if(room.players.some(p=>p.playerKey&&p.playerKey===playerKey)){const p=room.players.find(p=>p.playerKey===playerKey);p.id=socket.id;socket.join(room.code);if(typeof ack==='function'){ack({ok:true,room:publicRoom(room)});oneOnOneDiagnostics.joinAckSent++;}io.to(room.code).emit('oneOnOne:room:update',publicRoom(room));return;}
+  if(room.players.length>=2)return replyError(ack,'Esta sala já está cheia.');
+  room.players.push({id:socket.id,name:safeName(data.name),playerKey,profileStats:profileStatsFor(playerKey,data.profileStats),profilePhoto:safeProfilePhoto(data.profilePhoto)});socket.join(room.code);sendProfileStats(socket,room.players[room.players.length-1]);
+  room.started=true;room.bracket=makeBracket(room.players);room.bracket[0].matches[0].matchId='R0M0';
+  const payload=publicRoom(room);if(typeof ack==='function'){ack({ok:true,room:payload});oneOnOneDiagnostics.joinAckSent++;}io.to(room.code).emit('oneOnOne:room:update',payload);
+  const startData={code:room.code,players:room.players.map(p=>({id:p.id,name:p.name,playerKey:p.playerKey,profilePhoto:p.profilePhoto||''})),bracket:room.bracket,settings:room.settings};io.to(room.code).emit('oneOnOne:started',startData);
+ });
+ socket.on('oneOnOne:leave',(data={},ack)=>{
+  const room=getRoom(data.code);if(room?.oneOnOne&&!room.started){room.players=room.players.filter(p=>p.id!==socket.id);socket.leave(room.code);if(!room.players.length)rooms.delete(room.code);else{if(room.hostId===socket.id)room.hostId=room.players[0].id;io.to(room.code).emit('oneOnOne:room:update',publicRoom(room));}}
+  if(typeof ack==='function')ack({ok:true});
+ });
+ socket.on('tournament:create',(data={},ack)=>{
+  const size=Number(data.size); if(!FORMATS.has(size))return replyError(ack,'Formato de torneio inválido.');
+  const roomCode=code();const creatorKey=String(data.playerKey||"");const room={code:roomCode,size,hostId:socket.id,players:[{id:socket.id,name:safeName(data.name),playerKey:creatorKey,profileStats:profileStatsFor(creatorKey,data.profileStats),profilePhoto:safeProfilePhoto(data.profilePhoto)}],started:false,bracket:null,settings:normalizeTournamentSettings(data.settings)};
+  rooms.set(roomCode,room);socket.join(roomCode);sendProfileStats(socket,room.players[0]);if(typeof ack==='function')ack({ok:true,room:publicRoom(room)});broadcast(room);
+ });
+ socket.on('tournament:join',(data={},ack)=>{
+  const room=getRoom(data.code);if(!room)return replyError(ack,'Sala não encontrada. Confira o código.');
+  const existing=room.players.find(p=>p.id===socket.id);
+  if(existing){socket.join(room.code);if(typeof ack==='function')ack({ok:true,room:publicRoom(room)});return;}
+  if(room.started){
+   const rebound=rebindRoomPlayer(room,String(data.playerKey||""),socket);
+   if(!rebound)return replyError(ack,'Este torneio já foi iniciado ou este aparelho não pertence à sala.');
+   sendProfileStats(socket,rebound);
+   if(typeof ack==='function')ack({ok:true,room:publicRoom(room)});
+   broadcast(room);return;
+  }
+  if(room.players.length>=room.size)return replyError(ack,'Esta sala já está cheia.');
+  const joiningKey=String(data.playerKey||"");room.players.push({id:socket.id,name:safeName(data.name),playerKey:joiningKey,profileStats:profileStatsFor(joiningKey,data.profileStats),profilePhoto:safeProfilePhoto(data.profilePhoto)});socket.join(room.code);
+  sendProfileStats(socket,room.players[room.players.length-1]);
+  if(typeof ack==='function')ack({ok:true,room:publicRoom(room)});broadcast(room);
+ });
+ socket.on('tournament:start',(data={},ack)=>{
+  const room=getRoom(data.code);if(!room)return replyError(ack,'Sala não encontrada.');
+  if(room.hostId!==socket.id)return replyError(ack,'Somente o criador pode iniciar o torneio.');
+  if(room.started)return replyError(ack,'Este torneio já foi iniciado.');
+  if(room.players.length!==room.size)return replyError(ack,'Aguarde preencher todas as vagas.');
+  room.started=true;room.bracket=makeBracket(room.players);const payload={players:room.players.map(p=>({id:p.id,name:p.name})),bracket:room.bracket,settings:room.settings};
+  io.to(room.code).emit('tournament:started',payload);if(typeof ack==='function')ack({ok:true,bracket:room.bracket});
+ });
+ // ALTERADO AQUI - cria uma sala de partida exclusiva para os dois finalistas e identifica seus lugares.
+ socket.on('match:join',(data={},ack)=>{
+  const room=getRoom(data.code);if(!room||!room.started)return replyError(ack,'Torneio não encontrado ou ainda não iniciado.');
+  const bracketMatchId=String(data.matchId||'R0M0');
+  const found=findBracketMatch(room,bracketMatchId);if(!found)return replyError(ack,'Confronto não encontrado no chaveamento.');
+  const bracketMatch=found.match;
+  if(!bracketMatch.a?.id||!bracketMatch.b?.id)return replyError(ack,'Este confronto ainda aguarda a definição dos dois participantes.');
+  const playerKey=String(data.playerKey||'');
+  const endedMatchId=room.code+':'+bracketMatch.matchId;
+  const endedMatch=matches.get(endedMatchId);
+  // Se a partida já acabou por desistência, devolve o resultado ao cliente que reconectou,
+  // em vez de responder apenas "partida encerrada" e deixá-lo preso na gameplay.
+  if(endedMatch?.ended&&endedMatch.forfeit){
+   const knownPlayer=bracketMatch.a.playerKey===playerKey||bracketMatch.b.playerKey===playerKey;
+   const slot=bracketMatch.a.playerKey===playerKey?0:bracketMatch.b.playerKey===playerKey?1:-1;
+   if(slot<0)return replyError(ack,'Somente os dois participantes deste confronto podem jogar.');
+   if(typeof ack==='function')ack({ok:true,matchId:endedMatchId,bracketMatchId:bracketMatch.matchId,slot,players:[bracketMatch.a.name,bracketMatch.b.name],state:endedMatch.state,ready:false,ended:true,forfeit:endedMatch.forfeit,settings:room.settings});
+   return;
+  }
+  if(bracketMatch.completed||bracketMatch.winner||bracketMatch.status)return replyError(ack,'Esta partida já foi encerrada.');
+
+  let slot=bracketMatch.a.id===socket.id||!!playerKey&&bracketMatch.a.playerKey===playerKey?0:bracketMatch.b.id===socket.id||!!playerKey&&bracketMatch.b.playerKey===playerKey?1:-1;
+  if(slot<0)return replyError(ack,'Somente os dois participantes deste confronto podem jogar.');
+  const roomPlayer=room.players.find(p=>(playerKey&&p.playerKey===playerKey)||p.id===socket.id);
+  if(roomPlayer&&roomPlayer.id!==socket.id){
+   const oldId=roomPlayer.id;roomPlayer.id=socket.id;if(room.hostId===oldId)room.hostId=socket.id;
+   const updatePlayer=entry=>{if(!entry||typeof entry!=='object')return;if(entry.playerKey===roomPlayer.playerKey)entry.id=socket.id;Object.values(entry).forEach(value=>{if(Array.isArray(value))value.forEach(updatePlayer);else if(value&&typeof value==='object')updatePlayer(value);});};
+   updatePlayer(room.bracket);
+  }
+  const participant=bracketMatch[slot===0?'a':'b'];
+  if(roomPlayer){participant.id=socket.id;participant.playerKey=roomPlayer.playerKey||participant.playerKey;participant.profilePhoto=roomPlayer.profilePhoto||participant.profilePhoto||'';participant.profileStats=profileStatsFor(roomPlayer.playerKey,roomPlayer.profileStats||participant.profileStats||{});}
+  const matchId=room.code+':'+bracketMatch.matchId;
+  let match=matches.get(matchId);
+  if(!match){match={id:matchId,code:room.code,bracketMatchId:bracketMatch.matchId,players:[null,null],participants:[null,null],state:null,currentPlayer:0,started:false,ended:false,inactivityTimers:[null,null],lastActivity:[0,0]};matches.set(matchId,match);}
+  if(match.ended){if(typeof ack==='function')ack({ok:true,matchId,slot,players:[bracketMatch.a.name,bracketMatch.b.name],state:match.state,ready:false,ended:true,forfeit:match.forfeit||null,settings:room.settings});return;}
+  match.players[slot]=socket.id;match.participants[slot]={...participant};socket.join(room.code);socket.join(matchId);
+  const playerNames=[bracketMatch.a.name,bracketMatch.b.name];
+  if(typeof ack==='function')ack({ok:true,matchId,bracketMatchId,slot,players:playerNames,playerProfiles:[bracketMatch.a.profileStats||{},bracketMatch.b.profileStats||{}],playerPhotos:[bracketMatch.a.profilePhoto||'',bracketMatch.b.profilePhoto||''],state:match.state,ready:match.players.every(Boolean),ended:!!match.ended,forfeit:match.forfeit||null,settings:room.settings});
+  io.to(matchId).emit('match:presence',{players:match.players.map(Boolean),names:playerNames});
+  if(match.players.every(Boolean)){
+   match.started=true;
+   if(!match.lastActivity.some(Boolean)){match.lastActivity=[Date.now(),Date.now()];resetMatchInactivity(match,0);resetMatchInactivity(match,1);}
+   io.to(matchId).emit('match:ready',{matchId,names:playerNames,state:match.state,currentPlayer:match.currentPlayer});
+   if(!match.state)io.to(match.players[0]).emit('match:initialize-request',{matchId});
+   else io.to(matchId).emit('match:state',match.state);
+  }
+ });
+ // ALTERADO AQUI - qualquer interação na mesa renova somente o relógio invisível daquele jogador.
+ socket.on('match:activity',(data={},ack)=>{
+  const match=matches.get(String(data.matchId||''));
+  if(!match||!match.started||match.ended)return replyError(ack,'Partida online indisponível.');
+  const slot=match.players.indexOf(socket.id);
+  if(slot<0)return replyError(ack,'Você não pertence a esta partida.');
+  resetMatchInactivity(match,slot);
+  if(typeof ack==='function')ack({ok:true});
+ });
+ // ALTERADO AQUI - apenas o jogador da vez pode anunciar o início de uma tacada.
+ socket.on('match:shot-start',(data={},ack)=>{
+  const match=matches.get(String(data.matchId||''));if(!match||!match.started||match.ended)return replyError(ack,'Partida online indisponível.');
+  const slot=match.players.indexOf(socket.id);if(slot<0||slot!==match.currentPlayer)return replyError(ack,'Ainda não é sua vez de jogar.');
+  // ALTERADO AQUI - valida e transmite o estado da tacada no instante do impacto.
+  // O adversário recebe posições, velocidades e dados da jogada para iniciar a mesma animação.
+  if(!data.state||!Array.isArray(data.state.balls)||data.state.balls.length>16)
+   return replyError(ack,'Dados da tacada inválidos.');
+  const motionState=data.state;
+  if(!motionState.balls.every(ball=>Number.isFinite(ball.x)&&Number.isFinite(ball.y)&&Number.isFinite(ball.vx)&&Number.isFinite(ball.vy)))
+   return replyError(ack,'Posições ou velocidades da tacada inválidas.');
+  io.to(match.id).emit('match:opponent-shot',{slot,name:safeName(data.name)});
+  io.to(match.id).emit('match:shot-motion',{slot,state:motionState});
+  if(typeof ack==='function')ack({ok:true});
+ });
+ // ALTERADO AQUI - retransmite snapshots durante a tacada sem alterar o estado final salvo no servidor.
+ socket.on('match:shot-motion',(data={},ack)=>{
+  const match=matches.get(String(data.matchId||''));
+  if(!match||!match.started||match.ended)return replyError(ack,'Partida online indisponível.');
+  const slot=match.players.indexOf(socket.id);
+  if(slot<0||slot!==match.currentPlayer)return replyError(ack,'Tacada fora da vez.');
+  const motionState=data.state;
+  if(!motionState||!Array.isArray(motionState.balls)||motionState.balls.length>16)return replyError(ack,'Dados do movimento inválidos.');
+  if(!motionState.balls.every(ball=>Number.isFinite(ball.x)&&Number.isFinite(ball.y)&&Number.isFinite(ball.vx)&&Number.isFinite(ball.vy)))return replyError(ack,'Posições ou velocidades inválidas.');
+  socket.to(match.id).emit('match:shot-motion',{slot,state:motionState});
+  if(typeof ack==='function')ack({ok:true});
+ });
+ // ALTERADO AQUI - recebe e replica o estado completo da mesa ao terminar cada tacada.
+ socket.on('match:state',(data={},ack)=>{
+  const match=matches.get(String(data.matchId||''));if(!match||!match.started||match.ended)return replyError(ack,'Partida online indisponível.');
+  const slot=match.players.indexOf(socket.id);if(slot<0)return replyError(ack,'Você não pertence a esta partida.');
+  if(data.initial){if(slot!==0||match.state)return replyError(ack,'Estado inicial não autorizado.');}
+  else if(slot!==match.currentPlayer)return replyError(ack,'Tacada fora da vez.');
+  if(data.timeout&&slot!==match.currentPlayer)return replyError(ack,'Relógio enviado fora da vez.');
+  if(!data.state||!Array.isArray(data.state.balls)||data.state.balls.length>16)return replyError(ack,'Estado da mesa inválido.');
+  match.state=data.state;resetMatchInactivity(match,slot);match.currentPlayer=Number(data.state.currentPlayer)===1?1:0;
+  if(data.state.gameOver){
+   const result=data.result||{};
+   // ALTERADO AQUI - resultado oficial é derivado do placar final: maior pontuação vence, igualdade é empate.
+   const room=getRoom(match.code);
+   const scoreA=Number(result.scoreA),scoreB=Number(result.scoreB);
+   let winnerSlot=result.winnerSlot===null?null:Number(result.winnerSlot);
+   if(Number.isFinite(scoreA)&&Number.isFinite(scoreB))winnerSlot=scoreA===scoreB?null:(scoreA>scoreB?0:1);
+   if(winnerSlot!==null&&winnerSlot!==0&&winnerSlot!==1)return replyError(ack,'Resultado final sem vencedor válido.');
+   const normalizedResult={...result,scoreA:Number.isFinite(scoreA)?scoreA:0,scoreB:Number.isFinite(scoreB)?scoreB:0,winnerSlot};
+   match.ended=true;clearMatchInactivity(match);
+   recordRivalryMatch(match,{scoreA:normalizedResult.scoreA,scoreB:normalizedResult.scoreB,winnerSlot,type:normalizedResult.type||'score'});
+   const found=room&&!room.oneOnOne?findBracketMatch(room,match.bracketMatchId):null;
+   if(room?.oneOnOne)recordOneOnOneResult(room,match,normalizedResult);
+   if(room?.leagueId)recordLeagueResult(room,match,normalizedResult);
+   if(found){
+    const completed=completeBracketMatch(room,found.match,found.roundIndex,found.matchIndex,{
+     winnerSlot,scoreA:normalizedResult.scoreA,scoreB:normalizedResult.scoreB,type:'score',status:'FINALIZADA'
+    });
+    match.result=completed?.result||null;
+   }
+  }
+  io.to(match.id).emit('match:state',match.state);
+  if(typeof ack==='function')ack({ok:true});
+ });
+ socket.on('match:history:get',(data={},ack)=>{
+  const match=matches.get(String(data.matchId||''));if(!match)return replyError(ack,'Partida não encontrada para consultar o histórico.');
+  const slot=match.players.indexOf(socket.id);if(slot<0)return replyError(ack,'Somente os participantes podem consultar este histórico.');
+  const a=match.participants?.[0],b=match.participants?.[1];if(!a?.playerKey||!b?.playerKey)return replyError(ack,'Identidade dos jogadores indisponível para o histórico.');
+  const pair=rivalryPairKey(a.playerKey,b.playerKey);const records=Array.isArray(rivalryHistory[pair])?rivalryHistory[pair]:[];
+  if(typeof ack==='function')ack({ok:true,records:[...records].sort((x,y)=>new Date(x.date)-new Date(y.date))});
+ });
+ socket.on('match:chat',(data={})=>{
+  const match=matches.get(String(data.roomId||''));if(!match||!match.players.includes(socket.id))return;
+  io.to(match.id).emit('match:chat',{roomId:match.id,name:safeName(data.name),message:String(data.message||'').slice(0,180)});
+ });
+ socket.on('disconnect',()=>{
+  // ALTERADO AQUI - limpa presença temporária da Liga ao desconectar.
+  for(const league of Object.values(leagues)){let changed=false;(league.players||[]).forEach(player=>{if(player.socketId===socket.id){player.socketId=null;player.activeLeagueId=null;changed=true;}});if(changed)persistLeagues();}
+  for(const [roomCode,room] of rooms){
+   if(!room.started){
+    const before=room.players.length;room.players=room.players.filter(p=>p.id!==socket.id);
+    if(room.players.length!==before){if(room.players.length===0){rooms.delete(roomCode);continue;}if(room.hostId===socket.id)room.hostId=room.players[0].id;if(room.oneOnOne)io.to(room.code).emit('oneOnOne:room:update',publicRoom(room));else broadcast(room);}
+   }
+  }
+  for(const match of matches.values()){
+   const slot=match.players.indexOf(socket.id);
+   if(slot>=0)io.to(match.id).emit('match:presence',{players:match.players.map(Boolean),disconnectedSlot:slot});
+  }
+ });
 });
+initializeLeagueStorage().then(()=>server.listen(PORT,()=>console.log(`PENALTY MASTER online na porta ${PORT} (Neon PostgreSQL)`))).catch(error=>{console.error('Falha ao iniciar armazenamento Neon:',error);process.exit(1);});
