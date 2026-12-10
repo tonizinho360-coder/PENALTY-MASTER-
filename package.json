@@ -1,11 +1,11 @@
 {
   "name": "penalty-master-server",
-  "version": "1.1.0",
-  "description": "Servidor multiplayer do PENALTY MASTER com persistência de ligas no Neon PostgreSQL",
+  "version": "1.2.0",
+  "description": "Servidor multiplayer PENALTY MASTER com ligas persistidas no Neon",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
   "dependencies": {
-    "express": "^5.1.0",
+    "express": "^4.21.2",
     "socket.io": "^4.8.1",
     "pg": "^8.16.3"
   }
